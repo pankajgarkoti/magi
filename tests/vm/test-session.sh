@@ -101,17 +101,16 @@ check "magi-status --once prints a frame (SYSTEM, mAGI version)" bash -c "magi-s
 check "ALT + M is bound to magi-status-show" bash -c "hyprctl -j binds | python3 -c \"import json,sys; sys.exit(0 if any(b['key'].upper()=='M' and b['modmask']==8 for b in json.load(sys.stdin)) else 1)\""
 tmux kill-window -t "$(mswin)" 2>/dev/null
 hyprctl dispatch 'hl.dsp.focus({ workspace = 4 })' >/dev/null
+prewin=$(tmux list-windows -a -F '#{window_name} #{window_active}' | awk '$2==1{print $1; exit}')
 hyprctl dispatch 'hl.dsp.exec_cmd("magi-status-show")' >/dev/null
 check "ALT + M created the tmux window magi-status" waitfor 10 bash -c "tmux list-windows -a -F '#W' | grep -qx magi-status"
 check "  ... running the panel" waitfor 10 bash -c "tmux capture-pane -p -t \"\$(mswin)\" | grep -q 'mAGI STATUS'"
 check "  ... selected, in a session a terminal shows" waitfor 10 panel_selected
-check "  ... and that terminal has focus (left workspace 4)" waitfor 10 active_ok
-info "panel window: $(tmux list-windows -a -F '#S:#I #W' | grep magi-status) · focus: $(hyprctl -j activewindow | python3 -c "import json,sys; c=json.load(sys.stdin); print(c.get('class'), c.get('workspace',{}).get('name'))")"
-tmux select-window -t "$(tmux list-windows -a -F '#S:#I #W' | grep magi-status | cut -d' ' -f1 | cut -d: -f1):^"
-hyprctl dispatch 'hl.dsp.focus({ workspace = 4 })' >/dev/null
+check "  ... simple toggle does not steal focus" waitfor 5 bash -c "hyprctl -j activewindow | python3 -c \"import json,sys; c=json.load(sys.stdin); sys.exit(0 if c.get('class') not in ('Alacritty','magi-scratch') else 1)\""
+info "panel window: $(tmux list-windows -a -F '#S:#I #W' | grep magi-status) · came from: $prewin"
 hyprctl dispatch 'hl.dsp.exec_cmd("magi-status-show")' >/dev/null
-check "ALT + M again (window exists, other window selected): panel shown right away" waitfor 5 panel_selected
-check "  ... terminal focused again" waitfor 5 active_ok
+check "ALT + M again toggles back to the window we came from" waitfor 5 bash -c "tmux list-windows -a -F '#W #{window_active}' | grep -q '^$prewin 1$'"
+check "  ... still no focus theft" waitfor 5 bash -c "hyprctl -j activewindow | python3 -c \"import json,sys; c=json.load(sys.stdin); sys.exit(0 if c.get('class') not in ('Alacritty','magi-scratch') else 1)\""
 check "orch-thread add / count (same as orch thread)" bash -c "orch-thread add 'orch-thread alias test $$' </dev/null && orch-thread scan | grep -q 'alias test $$'"
 check "open-threads reminder at :30 every 3 h" bash -c "systemctl --user show -p TimersCalendar orch-open-threads.timer | grep -q '00/3:30:00'"
 

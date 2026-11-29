@@ -158,7 +158,7 @@ loses nothing. Use it as you go:
   Raise them with the user like open threads.
 - `orch status` is the one-screen summary. Read it, and `orch-bus unread`, after any restart.
 - `magi-status --once` prints the whole system's state (units, windows, bus, browser, notes,
-  memory, disk). The user sees the same panel with ALT + M (tmux window `magi-status`).
+  memory, disk). The user sees the same panel with ALT + M, which toggles between the current tmux window and the `magi-status` window without stealing focus.
 - `orch-doctor.timer` runs `orch doctor` every 15 minutes: units, the core tmux windows (`bus`,
   `chrome`), the agent browser, browser-bus, the ledger, the notes repo and the links from
   `~/notes/orchestrator/system`. It fixes what is safe, commits the notes, and puts the rest on the
