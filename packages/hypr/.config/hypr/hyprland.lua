@@ -206,7 +206,7 @@ hl.bind(mod .. " + SHIFT + Space", hl.dsp.exec_cmd("magi"))
 hl.bind(mod .. " + SHIFT + M",     hl.dsp.exec_cmd("magi-agent voice toggle"))
 hl.bind(mod .. " + E",             hl.dsp.exec_cmd("nautilus --new-window"))
 hl.bind(mod .. " + O",             hl.dsp.exec_cmd("magi-overview"))
--- Status panel (tmux window magi-status, created if missing): the one Alt bind; the rest of Alt is tmux's
+-- Status panel: ALT + M toggles the current tmux window and magi-status (created if missing), without focus theft; the rest of Alt is tmux's
 hl.bind("ALT + M",                 hl.dsp.exec_cmd("magi-status-show"))
 -- ranger in Alacritty (SUPER+SHIFT+E stays "exit Hyprland")
 hl.bind(mod .. " + R",             hl.dsp.exec_cmd(terminal .. " --class eva-files -e ranger"))

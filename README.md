@@ -148,12 +148,12 @@ screen. Open threads are also checkboxes in the daily note (see [Notes](#your-te
 agent browser, browser-bus, the notes repo and its links, ledger integrity and a daily backup.
 It fixes what is safe and puts the rest on the bus, once per change.
 
-**Status panel.** ALT + M shows `magi-status`, a read-only panel in the tmux window
-`magi-status`: the image version and any staged update, the orchestrator and its agents, the
-listener, the ledger and doctor, the event bus, browser-bus and agent browser, the timers, the
-notes repo, memory, disk and battery. It refreshes every 15 seconds. If the window doesn't exist,
-ALT + M creates it (in session `magi`), and if no terminal shows that session it opens one.
-`magi-status --once` prints one frame. (0.2.0 kept the ledger and
+**Status panel.** ALT + M toggles between the current tmux window and `magi-status`, a read-only
+panel in the tmux window `magi-status`: the image version and any staged update, the orchestrator
+and its agents, the listener, the ledger and doctor, the event bus, browser-bus and agent browser,
+the timers, the notes repo, memory, disk and battery. It refreshes every 15 seconds. If the window
+doesn't exist, ALT + M creates it (in session `magi`); pressing again returns to the window you
+came from. It never grabs focus or raises a terminal. `magi-status --once` prints one frame. (0.2.0 kept the ledger and
 threads in `~/.local/share/magi`; 0.3.0 moves them into the notes at first login.)
 
 **Agent browser.** The tmux window `chrome` runs `chrome-debug`: Fedora's Chromium with its own
