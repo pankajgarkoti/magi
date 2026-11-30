@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Headless daily-note creation with carry-over.
+
+Pressing <leader>dn in Neovim runs daily-notes.nvim's open_daily_note(), which copies
+the most recent note into today's and strips the # Notes / # Logs bodies. Agents and
+timers cannot press that key. This CLI gives them the same result without Neovim,
+and additionally drops stale '## From voice (...)' blocks, which the plugin's
+top-level-only ignored_headers cannot remove.
+
+Usage:
+  daily-note [--day YYYY-MM-DD] [--dry-run]
+    Ensure the note exists; create it with carry-over if missing. Prints the path.
+    Idempotent: an existing note is never rewritten.
+
+Carry-over rules:
+  - most recent earlier note within 7 days (plugin search_depth)
+  - strip its frontmatter
+  - drop # Notes and # Logs bodies (matching ignored_headers = Notes, Logs)
+  - drop stale '## From voice (...)' task blocks; the digest re-adds live ones
+  - drop bare '- [ ]' template placeholders
+  - keep # Tasks, ## Open threads and all other headers/content
+  - write plugin-style metadata (id, aliases, tags, template_version)
+"""
+import argparse
+import datetime as dt
+import os
+import pathlib
+import subprocess
+import sys
+
+HOME = pathlib.Path.home()
+NOTES = pathlib.Path(os.environ.get("ORCH_NOTES", HOME / "Desktop/notes")).expanduser()
+TEMPLATE = NOTES / "templates/daily.md"
+DEPTH = 7
+STALE_VOICE = "## From voice"
+IGNORED_TOP = {"# Notes", "# Logs"}
+TAIL_HEADERS = ["# Notes", "# Logs", "# Scratch"]
+
+
+def note_path(day: dt.date) -> pathlib.Path:
+    return NOTES / f"Journal/{day:%Y}/{day:%m}/{day:%Y-%m-%d}.md"
+
+
+def template_version() -> str:
+    try:
+        for line in TEMPLATE.read_text().splitlines():
+            if line.startswith("template_version:"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return dt.date.today().isoformat()
+
+
+def metadata(day: dt.date) -> str:
+    return "\n".join([
+        "---",
+        f"id: {day:%Y-%m-%d}",
+        "aliases:",
+        f"    - {day:%B %d, %Y}",
+        "tags:",
+        "    - daily",
+        "    - log",
+        "    - daily-notes",
+        f"template_version: {template_version()}",
+        "---",
+        "",
+    ])
+
+
+def strip_frontmatter(lines: list[str]) -> list[str]:
+    if lines and lines[0].strip() == "---":
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                return lines[i + 1:]
+    return lines
+
+
+def carried_body(lines: list[str]) -> list[str]:
+    """Copy forward everything except ignored sections and stale voice blocks."""
+    out: list[str] = []
+    ignored = False
+    voice = False
+    for line in strip_frontmatter(lines):
+        if line.startswith("# "):  # top-level header resets section state
+            ignored = line.strip() in IGNORED_TOP
+            voice = False
+            out.append(line)
+            continue
+        if line.startswith("## ") or line.startswith("### "):
+            if ignored:
+                continue
+            voice = line.startswith(STALE_VOICE)
+            if not voice:
+                out.append(line)
+            continue
+        if ignored or voice:
+            continue
+        if line.strip() == "- [ ]":  # bare template placeholder, not a real thread
+            continue
+        out.append(line)
+    # The plugin keeps these headers even when empty; make sure they exist.
+    heads = {l.strip() for l in out if l.startswith("# ")}
+    for h in TAIL_HEADERS:
+        if h not in heads:
+            out += ["", h]
+    return out
+
+
+def recent_note(day: dt.date) -> pathlib.Path | None:
+    for i in range(1, DEPTH + 1):
+        p = note_path(day - dt.timedelta(days=i))
+        if p.is_file():
+            return p
+    return None
+
+
+def build(day: dt.date) -> str:
+    body = []
+    src = recent_note(day)
+    if src:
+        body = carried_body(src.read_text().splitlines())
+    elif TEMPLATE.is_file():
+        body = strip_frontmatter(TEMPLATE.read_text().splitlines())
+    text = metadata(day) + "\n".join(body).strip("\n") + "\n"
+    return text
+
+
+def ensure(day: dt.date, dry: bool = False) -> pathlib.Path:
+    path = note_path(day)
+    if path.exists():
+        return path
+    text = build(day)
+    if dry:
+        print(f"[dry-run] would create {path} from {recent_note(day) or TEMPLATE}")
+        print(text)
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.daily-note.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)  # atomic: two callers cannot half-write the same note
+    subprocess.run(["orch-bus", "emit", "daily-note",
+                    f"created {path.name} with carry-over from "
+                    f"{recent_note(day).name if recent_note(day) else 'template'}"],
+                   capture_output=True, timeout=10)
+    return path
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--day", help="YYYY-MM-DD (default: today)")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    day = dt.date.fromisoformat(a.day) if a.day else dt.date.today()
+    print(ensure(day, dry=a.dry_run))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
