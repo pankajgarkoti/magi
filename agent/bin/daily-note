@@ -139,8 +139,8 @@ def ensure(day: dt.date, dry: bool = False) -> pathlib.Path:
     tmp.write_text(text)
     os.replace(tmp, path)  # atomic: two callers cannot half-write the same note
     subprocess.run(["orch-bus", "emit", "daily-note",
-                    f"created {path.name} with carry-over from "
-                    f"{recent_note(day).name if recent_note(day) else 'template'}"],
+                    f"created {path} with carry-over from "
+                    f"{recent_note(day) if recent_note(day) else 'template'}"],
                    capture_output=True, timeout=10)
     return path
 
