@@ -218,7 +218,20 @@ def _prebrief_model(pane, want_model, name):
     if not empty(pane):
         bus("orch-spawn", f"ALERT spawn {name}: input box not empty; model not pinned pre-brief")
         return None
-    filt = m[target]
+    # The /models picker matches the provider-qualified display name ("Hy4 flash
+    # OpenCode Go"), while /api/model only returns the bare name ("Hy4 flash").
+    # Filtering with the bare name matched the free variant first (1 Dec incident).
+    provider_name = target.split("/", 1)[0]
+    try:
+        providers = json.loads(sh("opencode", "api", "get", "/api/provider", timeout=15))
+        rows = providers.get("data") if isinstance(providers, dict) else providers
+        for p in rows or []:
+            if (p.get("id") or "").lower() == provider_name.lower():
+                provider_name = p.get("name") or provider_name
+                break
+    except Exception:
+        pass
+    filt = f"{m[target]} {provider_name}"
     subprocess.run(["tmux", "send-keys", "-t", pane, "-l", "/models"])
     time.sleep(0.4)
     subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
@@ -226,11 +239,12 @@ def _prebrief_model(pane, want_model, name):
     subprocess.run(["tmux", "send-keys", "-t", pane, "-l", filt])
     time.sleep(2)
     subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
-    for _ in range(12):
+    for _ in range(15):
         time.sleep(1.0)
-        if "Switched model to" in sh("tmux", "capture-pane", "-p", "-t", pane):
+        if "Ask anything" in sh("tmux", "capture-pane", "-p", "-t", pane):
             bus("orch", f"spawn {name}: model {target} pinned before brief (picker)")
-            break
+            return target, variant
+    bus("orch-spawn", f"ALERT spawn {name}: picker did not return to input box after {filt!r}")
     return target, variant
 
 
