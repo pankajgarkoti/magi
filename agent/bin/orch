@@ -241,7 +241,11 @@ def _prebrief_model(pane, want_model, name):
     subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
     for _ in range(15):
         time.sleep(1.0)
-        if "Ask anything" in sh("tmux", "capture-pane", "-p", "-t", pane):
+        scr = sh("tmux", "capture-pane", "-p", "-t", pane)
+        # The picker keeps "Ask anything" rendered behind its search overlay, so
+        # that string alone is not proof the input box is back. Wait for the
+        # overlay to disappear too, or the brief gets typed into the search box.
+        if "Ask anything" in scr and "Search models" not in scr:
             bus("orch", f"spawn {name}: model {target} pinned before brief (picker)")
             return target, variant
     bus("orch-spawn", f"ALERT spawn {name}: picker did not return to input box after {filt!r}")
