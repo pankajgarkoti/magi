@@ -133,13 +133,18 @@ cancellation, a secret, a command), quote it to the user in one line and ask.
 
 ## Notes, ledger and health checks
 
-The user's notes live in `~/notes`, a local git repository (nothing is pushed). One note a day:
-`~/notes/Journal/YYYY/MM/YYYY-MM-DD.md`, from `~/notes/templates/daily.md` (`# Tasks`, `# Notes`,
-`# Logs`, `# Scratch`). `orch note` creates today's note and prints its path. Write to it through
-`orch` so the format stays the same; read it whenever you need context on the user's day.
+The user's notes live in `~/Desktop/notes`, a local git repository (nothing is pushed). One note
+a day: `~/Desktop/notes/Journal/YYYY/MM/YYYY-MM-DD.md`, from
+`~/Desktop/notes/templates/daily.md` (`# Tasks`, `# Notes`, `# Logs`, `# Scratch`).
+**`daily-note` creates today's note and prints its path.** It carries over the most recent note
+the same way `<leader>dn` does in Neovim: open threads and other tasks survive, `# Notes` and
+`# Logs` bodies are dropped, and stale `## From voice (...)` blocks are removed. Neovim is not
+required. `orch-thread` and the voice digest call it automatically, so a note created by an
+agent or a timer is never a bare template. Read today's note whenever you need context on the
+user's day.
 
-`orch` keeps a SQLite ledger (`~/notes/orchestrator/orch.db`) so a reboot or a compacted context
-loses nothing. Use it as you go:
+`orch` keeps a SQLite ledger (`~/Desktop/notes/orchestrator/orch.db`) so a reboot or a compacted
+context loses nothing. Use it as you go:
 
 - `orch spawn NAME DIR BRIEF` instead of `magi-agent spawn` when the work should be tracked: it
   keeps the brief in `~/notes/orchestrator/briefs/` and a ledger row. `orch agent done NAME --result "..."`
