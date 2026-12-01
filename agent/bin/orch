@@ -1,149 +1,116 @@
 #!/usr/bin/env python3
-"""orch: the orchestrator's ledger and health check.
+"""orch: the orchestrator's ledger and control CLI.
 
-The notes folder (~/notes, NOTES_DIR in ~/.config/magi/agent.conf) is a local git repository:
-
-  templates/daily.md                 the daily-note template: # Tasks, # Notes, # Logs, # Scratch
-  Journal/YYYY/MM/YYYY-MM-DD.md      one note a day. The orchestrator writes open threads under
-                                     "## Open threads" (inside # Tasks; tick a box to close it),
-                                     voice action items as "## From voice (...)" sections, and
-                                     decisions, deliverables and finished agents under # Logs
-  orchestrator/orch.db               the ledger (SQLite, WAL; one backup a day in backups/, 14 kept)
-  orchestrator/briefs/DATE/NAME.md   every brief given to an agent through `orch spawn`
-  orchestrator/system/               the orchestrator layer (scripts, units, ORCHESTRATOR.md),
-                                     copied from the image and symlinked into ~/.local/bin and
-                                     ~/.config/systemd/user by system/install.sh
-
-`orch doctor` commits changes to the notes repo (local commits only; nothing is pushed).
+One SQLite file holds metadata about everything the orchestrator runs or tracks:
+  ~/Desktop/notes/orchestrator/orch.db   (WAL; daily backups in ~/Desktop/notes/orchestrator/backups/)
 
 Tables
-  agents        agent windows started through `orch spawn`: name, pane, cwd, brief, status, result
-  threads       open threads (work or decisions not yet addressed); the human view is the daily
-                note's "## Open threads" checklist: tick a box there to close it
-  watchers      probes, monitors and other standing watches: what, why, until when, last seen working
-  decisions     the user's decisions, so nothing is asked twice
-  deliverables  PRs, deploys, releases, messages sent
-  nudges        timed messages put on the bus (open threads)
-  events        a mirror of the event bus log (~/.local/state/orchestrator/events.jsonl)
+  agents        every agent window (opencode by default): name, pane, session, cwd, brief, task, status, result, resume command
+  threads       open threads (unaddressed work / decisions); the daily note is the human view (tick there)
+  watchers      timers, monitors, background waiters, persistent windows: what, why, until when, last ok
+  decisions     the owner's decisions, so nothing is re-asked or re-litigated
+  deliverables  PRs, deploys, flags flipped, artifacts, messages sent
+  nudges        every timed nudge typed into the orchestrator (voice-digest, open-threads)
+  events        mirror of the orch-bus log (~/.local/state/orchestrator/events.jsonl)
 
-Commands (idempotent; none blocks for more than a few seconds)
-  orch init                                  set up the notes repo, ledger and system/ (idempotent)
-  orch spawn NAME DIR BRIEF [--task T] [--agent A]   copy the brief, magi-agent spawn, ledger row
-  orch agent done|lost NAME [--result R]
-  orch agents [--all]                        running agents (or all)
-  orch thread add "line" [details on stdin] | scan | count
+Commands (all idempotent; none block for more than a few seconds)
+  orch init                                   create/upgrade the schema, import reaper log + daily-note threads
+  orch spawn NAME CWD BRIEF [--task T] [--resume SID] [--standing] [--model M]
+                                              durable brief copy (+ `orch done` footer), tmux window, ledger row, start-check;
+                                              tracked until done (reaper wakes, never closes); --standing = routine agent, untracked
+  orch agent done|lost|reaped NAME [--result R] [--session SID]
+  orch agents [--all]                         running agents (or all)
+  orch done NAME "one-line result"            the agent itself marks its brief finished (footer of every brief)
+  orch unfinished [--days N] [--json|--line]  spawned agents (open or closed) whose brief isn't marked done
+  orch thread add "line" [details on stdin]   = orch-thread add (daily note + ledger)
+  orch thread scan|count [--days N]           unticked threads (syncs ticks from the notes first)
   orch watch add NAME KIND PURPOSE [--cmd C] [--until ISO] | ok NAME | end NAME
   orch watches
-  orch decide "text" [--context C]           log a decision of the user's
-  orch deliver KIND REF "title" [--url U]    log a PR / deploy / release / message
-  orch sync                                  ingest new bus events, ticked threads, closed windows
-  orch status [--brief]                      one-screen summary
-  orch up                                    start everything: tmux session, core windows, doctor
-  orch doctor [--quiet]                      check every piece, fix what is safe, report the rest on the bus
-  orch nudge-threads                         (orch-open-threads.timer, every 3 h) remind the orchestrator of open threads
-  orch voice-digest                          (voice-digest.timer) action items from what the listener heard -> daily note
-  orch system update                         refresh notes/orchestrator/system from the image, re-link, commit
-  orch note [today|path]                     today's daily note (created from the template); print its path
+  orch decide "text" [--context C]            log an owner decision
+  orch deliver KIND REF "title" [--url U]     log a PR / deploy / flag / artifact / message
+  orch nudge KIND "text"                      log a nudge typed into the orchestrator window
+  orch sync                                   ingest new bus events, note ticks, dead panes
+  orch status [--brief]                       one-screen summary (used by the session-start hook)
+  orch up [--wake]                            start everything: tmux layout, core windows, pins, doctor, wake the orchestrator
+  orch doctor [--quiet]                       check every piece; fix what is safe, report the rest on the bus
+  orch tell NAME TEXT                         deliver TEXT to NAME's input (opencode: prompt API, fallback send-keys; claude: paste)
+  orch key NAME KEY                           send a control key (c-c, enter, up, down, escape) WITHOUT -l
+  orch clear NAME                             interrupt (C-c) until NAME's input box is empty (cleared|already-clear|failed)
+  orch model NAME MODEL                       switch NAME's model (display-name filter, API-verified; claude: best-effort error)
+  orch restart NAME [--model M] [--fresh]     respawn NAME's pane on its ledger SID (re-binds TUI; --fresh mints new SID)
+  orch run NAME --model M -- PROMPT           one-shot `opencode run` in NAME's cwd, log to /tmp/opencode/<name>.log
+  orch focus NAME [--force]                 switch tmux client to a window; REFUSES running-agent panes
+  orch log TEXT (or stdin)                   append '- HH:MM TEXT' to today's Journal daily note (# Logs)
 """
-import datetime as dt, hashlib, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, time
+import shlex
+import datetime as dt, json, os, pathlib, re, secrets, shutil, sqlite3, string, subprocess, sys, time
 
 HOME = pathlib.Path.home()
-DATA = pathlib.Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "magi"
-STATE_HOME = pathlib.Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state"))
-CONF = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "magi/agent.conf"
-
-
-def _notes_dir():
-    v = os.environ.get("ORCH_NOTES")
-    try:
-        for line in CONF.read_text().splitlines():
-            if line.startswith("NOTES_DIR=") and not v:
-                v = line.split("=", 1)[1].strip().strip("'\"")
-    except OSError:
-        pass
-    return pathlib.Path(os.path.expanduser(v or "~/notes"))
-
-
-NOTES = _notes_dir()
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+import opencode_state as oc  # shared reads: which opencode session runs where, idle times
+NOTES = pathlib.Path(os.environ.get("ORCH_NOTES", HOME / "Desktop/notes")).expanduser()
 ROOT = NOTES / "orchestrator"
 DB = ROOT / "orch.db"
-BACKUPS = ROOT / "backups"
 BRIEFS = ROOT / "briefs"
-SYSDIR = ROOT / "system"
-TEMPLATE = NOTES / "templates/daily.md"
-OLD_DB, OLD_THREADS = DATA / "orch.db", DATA / "threads.md"   # 0.2.0 locations, migrated by init
-VOICE = STATE_HOME / "magi/voice"
-IMAGE_AGENT = pathlib.Path("/usr/share/magi/agent")
-BUS = STATE_HOME / "orchestrator/events.jsonl"
-BB_STATUS = STATE_HOME / "browser-bus/status.json"
-REAP_LOG = STATE_HOME / "tmux-reap/closed.log"
-SESSION = "magi"
-PORT = int(os.environ.get("MAGI_BROWSER_PORT", 9222))
-HERE = pathlib.Path(os.path.realpath(__file__)).parent
+BACKUPS = ROOT / "backups"
+TOOLING = ROOT / "tooling"
+STATE = HOME / ".local/state/orchestrator"
+BUS = STATE / "events.jsonl"
+REAP_LOG = HOME / ".local/state/tmux-reap/closed.log"
+BIN = HOME / ".local/bin"
+UNITS = HOME / ".config/systemd/user"
+SESSION = os.environ.get("ORCH_TMUX_SESSION", "code")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agents(
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, pane TEXT, cwd TEXT, brief_path TEXT, task TEXT, agent TEXT,
-  status TEXT NOT NULL DEFAULT 'running', result TEXT, resume_cmd TEXT,
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, pane TEXT, session_id TEXT, cwd TEXT, brief_path TEXT,
+  task TEXT, status TEXT NOT NULL DEFAULT 'running', result TEXT, resume_cmd TEXT,
   started_at TEXT NOT NULL, ended_at TEXT, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS agents_status ON agents(status, started_at);
+CREATE UNIQUE INDEX IF NOT EXISTS agents_reaped ON agents(name, session_id, started_at);
 CREATE TABLE IF NOT EXISTS threads(
-  id INTEGER PRIMARY KEY, raised_at TEXT NOT NULL, line TEXT NOT NULL UNIQUE, details TEXT,
-  source TEXT NOT NULL DEFAULT 'orchestrator', status TEXT NOT NULL DEFAULT 'open', resolved_at TEXT);
+  id INTEGER PRIMARY KEY, raised_at TEXT NOT NULL, note_day TEXT NOT NULL, line TEXT NOT NULL,
+  details TEXT, source TEXT NOT NULL DEFAULT 'orchestrator', status TEXT NOT NULL DEFAULT 'open',
+  resolved_at TEXT, UNIQUE(note_day, line));
 CREATE TABLE IF NOT EXISTS watchers(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, purpose TEXT NOT NULL, cmd TEXT,
   started_at TEXT NOT NULL, until TEXT, last_ok_at TEXT, status TEXT NOT NULL DEFAULT 'active', ended_at TEXT);
-CREATE TABLE IF NOT EXISTS decisions(id INTEGER PRIMARY KEY, at TEXT NOT NULL, text TEXT NOT NULL, context TEXT);
+CREATE TABLE IF NOT EXISTS decisions(
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, text TEXT NOT NULL, context TEXT);
 CREATE TABLE IF NOT EXISTS deliverables(
   id INTEGER PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, title TEXT NOT NULL, url TEXT,
   UNIQUE(kind, ref));
 CREATE TABLE IF NOT EXISTS events(
-  id INTEGER PRIMARY KEY, at REAL, ts TEXT, source TEXT, text TEXT, line_no INTEGER NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS nudges(id INTEGER PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL);
+  id INTEGER PRIMARY KEY, day TEXT NOT NULL, ts TEXT, source TEXT, text TEXT, line_no INTEGER NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS nudges(
+  id INTEGER PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 """
 
-# What the doctor expects. User units enabled for everyone in the image (systemctl --global):
-ALWAYS_UNITS = ["orch-bus.service", "browser-bus.service", "orch-doctor.timer", "orch-open-threads.timer",
-                "tmux-snapshot.timer", "voice-digest.timer", "tmux-restore.service"]
-# ... and the ones `magi-agent on` enables:
-AGENT_UNITS = ["magi-agents.service", "tmux-reap-stale.timer"]
-ONESHOT = {"magi-agents.service", "tmux-restore.service"}  # run once at login; only check that it is enabled
-SCRIPTS = ["orch-bus", "browser-bus", "chrome-debug", "magi-agent", "tmux-snapshot", "tmux-restore", "tmux-reap-stale"]
-# Core windows of session magi and what runs in them (magi-agent start creates them).
-WINDOWS = {"orchestrator": None, "bus": "orch-bus live", "chrome": "chrome-debug"}
+# Everything doctor expects to exist. Persistent windows: name -> pinned index (None = anywhere).
+TIMERS = ["orch-agent-check.timer", "tmux-reap-stale.timer", "tmux-snapshot.timer", "voice-digest.timer", "orch-open-threads.timer", "orch-doctor.timer"]
+SCRIPTS = ["orch", "orch-bus", "opencode-guard", "agent-stall-watch", "orch-agent-check", "orch-thread", "orch-open-threads-nudge", "tmux-reap-stale",
+           "tmux-snapshot", "tmux-restore", "voice-digest", "voice-digest-nudge", "voice-digest-run",
+           "orch-nudge-safe", "orch-nudge-wait", "orch-wake", "orch-briefing", "hud-say", "chrome-debug",
+           "chrome-guard", "voice-health", "magi-status", "battery-alarm", "goal-watch", "savenotes"]
+WINDOWS = {"notes": 1, "orchestrator": 2, "chrome": None, "magi-status": None}
 
 
 def now():
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def conf():
-    c = {}
-    try:
-        for line in CONF.read_text().splitlines():
-            if "=" in line and not line.lstrip().startswith("#"):
-                k, v = line.split("=", 1)
-                c[k.strip()] = v.strip().strip("'\"")
-    except OSError:
-        pass
-    return c
-
-
 def db():
     ROOT.mkdir(parents=True, exist_ok=True)
-    if not DB.exists() and OLD_DB.exists():  # 0.2.0 kept the ledger in ~/.local/share/magi
-        src, dst = sqlite3.connect(OLD_DB), sqlite3.connect(DB)
-        src.backup(dst)
-        dst.close(); src.close()
-        OLD_DB.rename(OLD_DB.with_suffix(".db.moved-to-notes"))
     c = sqlite3.connect(DB, timeout=10)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA busy_timeout=10000")
     c.executescript(SCHEMA)
-    if "note_day" not in [r[1] for r in c.execute("PRAGMA table_info(threads)")]:
-        c.execute("ALTER TABLE threads ADD COLUMN note_day TEXT")
+    cols = {r[1] for r in c.execute("PRAGMA table_info(agents)")}
+    for col, decl in (("track", "INTEGER NOT NULL DEFAULT 0"), ("done_marker", "TEXT")):
+        if col not in cols:  # finish enforcement (17 Nov): track=1 -> the brief must end in `orch done`
+            c.execute(f"ALTER TABLE agents ADD COLUMN {col} {decl}")
     return c
 
 
@@ -155,220 +122,403 @@ def sh(*a, timeout=10):  # every external call is bounded
         return ""
 
 
-def tool(name):
-    p = shutil.which(name) or shutil.which(name, path=str(HOME / ".local/bin"))
-    return p or str(HERE / name)
-
-
 def bus(source, text):
-    subprocess.run([tool("orch-bus"), "emit", source, text], capture_output=True, timeout=10)
+    # change-only: suppress repeat emits with identical normalized signature
+    try:
+        import re as _re
+        norm = _re.sub(r"\d+", "N", f"{source}:{text}")
+        last_f = pathlib.Path.home() / ".local/state/orchestrator" / f"last-{_re.sub(r'[^a-z0-9-]', '', source.lower())}"
+        last = last_f.read_text() if last_f.exists() else ""
+        if norm == last:
+            return
+        last_f.parent.mkdir(parents=True, exist_ok=True)
+        last_f.write_text(norm)
+    except Exception:
+        pass
+    subprocess.run([str(BIN / "orch-bus"), "emit", source, text], capture_output=True, timeout=10)
 
 
 def panes():
-    """window name -> (pane id, window index) for session magi."""
+    """window name -> (pane id, window index) for the main session."""
     out = {}
-    for line in sh("tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F", "#{window_name}\t#{window_index}\t#{pane_id}").splitlines():
-        w, i, p = line.split("\t")
-        out.setdefault(w, (p, int(i)))
+    for line in sh("tmux", "list-panes", "-a", "-F", "#{session_name}\t#{window_name}\t#{window_index}\t#{pane_id}").splitlines():
+        s, w, i, p = line.split("\t")
+        out.setdefault(w, (p, int(i), s))
     return out
 
 
 def opt(args, flag, default=None):
-    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else default
-
-
-def positional(args, flags=("--task", "--agent", "--result", "--cmd", "--until", "--context", "--url", "--source")):
-    out, skip = [], False
-    for a in args:
-        if skip:
-            skip = False
-        elif a in flags:
-            skip = True
-        else:
-            out.append(a)
-    return out
+    return args[args.index(flag) + 1] if flag in args else default
 
 
 # ---------------------------------------------------------------- agents
 def spawn(args):
-    pos = positional(args)
-    if len(pos) < 3:
-        sys.exit("usage: orch spawn NAME DIR BRIEF [--task T] [--agent A]")
-    name, cwd, brief = pos[0], os.path.abspath(os.path.expanduser(pos[1])), pos[2]
+    name, cwd, brief = args[0], os.path.expanduser(args[1]), args[2]
+    task, resume = opt(args, "--task", ""), opt(args, "--resume")
     day = dt.date.today().isoformat()
-    (BRIEFS / day).mkdir(parents=True, exist_ok=True)
+    BRIEFS.joinpath(day).mkdir(parents=True, exist_ok=True)
     dest = BRIEFS / day / f"{name}.md"
-    text = pathlib.Path(os.path.expanduser(brief)).read_text() if os.path.isfile(os.path.expanduser(brief)) else brief
+    if dest.exists() and dest.read_text().strip() != (pathlib.Path(brief).read_text() if os.path.isfile(os.path.expanduser(brief)) else brief).strip():
+        dest = BRIEFS / day / f"{name}-{dt.datetime.now():%H%M%S}.md"  # never overwrite an existing brief (16 Nov)
+    text = pathlib.Path(brief).read_text() if os.path.isfile(os.path.expanduser(brief)) else brief
+    # Finish enforcement (owner, 17 Nov 21:48: "you are failing to make sure the agents finish what they are
+    # told to"). Every brief ends with the `orch done` footer; the reaper wakes tracked agents that go idle
+    # without it (3 times), then reports them STALLED. --standing = a routine agent with no end: untracked.
+    track = 0 if "--standing" in args else 1
+    if track and "Standing owner authorization" not in text:
+        text = text.rstrip() + "\n\n" + AUTH_FOOTER + "\n"
+    if track and "orch done " not in text:
+        text = text.rstrip() + "\n\n" + FINISH_FOOTER.format(name=name) + "\n"
+    marker = done_marker(text)
     dest.write_text(text)
     if name in panes():
-        sys.exit(f"window {name} already exists in session {SESSION}")
-    cmd = [tool("magi-agent"), "spawn", name, cwd, str(dest)]
-    if opt(args, "--agent"):
-        cmd += ["--agent", opt(args, "--agent")]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    print(r.stdout.strip() or r.stderr.strip())
-    if r.returncode:
-        return r.returncode
+        sys.exit(f"window {name} already exists")
+    # Agents are opencode sessions (default agent, owner 23 Nov 2026). A generated id passed
+    # as -s lets every window be resumed by id alone: `opencode --auto -s <id>`.
+    sid = resume or ("ses_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24)))
+    cmd = f"opencode --auto -s {sid}; exec bash"
+    subprocess.run(["tmux", "new-window", "-d", "-t", f"{SESSION}:", "-n", name, "-c", cwd, cmd], check=True)
+    pane = panes().get(name, ("?",))[0]
     c = db()
-    c.execute("INSERT INTO agents(name,pane,cwd,brief_path,task,agent,started_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-              (name, panes().get(name, (None,))[0], cwd, str(dest),
-               opt(args, "--task") or (text.strip().splitlines() or [""])[0][:200], opt(args, "--agent"), now(), now()))
+    c.execute("INSERT INTO agents(name,pane,session_id,cwd,brief_path,task,started_at,updated_at,resume_cmd,track,done_marker) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+              (name, pane, sid, cwd, str(dest), task or text.strip().splitlines()[0][:200], now(), now(),
+               f"cd {cwd} && opencode --auto -s {sid}", track, marker))
     c.commit()
-    print(f"ledger: {name} recorded, brief {dest}")
-    return 0
+    # Background start-check: answer the folder-trust prompt, wait for the input box, deliver the brief,
+    # confirm it was taken. Detached so spawn returns at once.
+    want_model = opt(args, "--model")
+    subprocess.Popen([sys.executable, __file__, "_startcheck", name, pane, str(dest), sid, want_model or ""],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    print(f"spawned {name} ({pane}); brief {dest}; start-check running"
+          + (f"; model {want_model} pinned before brief" if want_model else ""))
 
+
+def _prebrief_model(pane, want_model, name):
+    """Pin the TUI model BEFORE the first brief is accepted, via /models picker.
+
+    Root cause (1 Dec): the old deferred `orch model` loop could never succeed
+    before the first message, because a brand-new SID has no server row until
+    the brief is delivered. It sys.exit('server has no session'), and the brief
+    is then processed on the default (free) model, hitting quota. The picker
+    needs no session row. _postbrief_model re-applies the exact variant once
+    the row exists. Returns (target, variant), or None on a bad model spec.
+    """
+    try:
+        m = _model_map()
+        target, variant = _resolve_model(want_model, m)
+    except SystemExit as e:
+        bus("orch-spawn", f"ALERT spawn {name}: bad --model {want_model!r} ({e})")
+        return None
+    empty = _opencode_box_empty
+    for _ in range(3):
+        if empty(pane):
+            break
+        subprocess.run(["tmux", "send-keys", "-t", pane, "C-c"])
+        time.sleep(1.0)
+    if not empty(pane):
+        bus("orch-spawn", f"ALERT spawn {name}: input box not empty; model not pinned pre-brief")
+        return None
+    # The /models picker matches the provider-qualified display name ("Hy4 flash
+    # OpenCode Go"), while /api/model only returns the bare name ("Hy4 flash").
+    # Filtering with the bare name matched the free variant first (1 Dec incident).
+    provider_name = target.split("/", 1)[0]
+    try:
+        providers = json.loads(sh("opencode", "api", "get", "/api/provider", timeout=15))
+        rows = providers.get("data") if isinstance(providers, dict) else providers
+        for p in rows or []:
+            if (p.get("id") or "").lower() == provider_name.lower():
+                provider_name = p.get("name") or provider_name
+                break
+    except Exception:
+        pass
+    filt = f"{m[target]} {provider_name}"
+    subprocess.run(["tmux", "send-keys", "-t", pane, "-l", "/models"])
+    time.sleep(0.4)
+    subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+    time.sleep(3)
+    subprocess.run(["tmux", "send-keys", "-t", pane, "-l", filt])
+    time.sleep(2)
+    subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+    # Selecting a model opens a SECOND picker, "Select variant". For hy4 the
+    # rows are Default / none / high, so high is two Downs from the top.
+    time.sleep(2)
+    if "Select variant" in sh("tmux", "capture-pane", "-p", "-t", pane):
+        v = (variant or "").lower()
+        for _ in range(2 if v == "high" else 1 if v == "none" else 0):
+            subprocess.run(["tmux", "send-keys", "-t", pane, "Down"])
+            time.sleep(0.3)
+        subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+    for _ in range(15):
+        time.sleep(1.0)
+        scr = sh("tmux", "capture-pane", "-p", "-t", pane)
+        # Both overlays still render "Ask anything" behind them, so that string
+        # alone is not proof the input box is back. Wait for both to disappear or
+        # the brief gets typed into a picker instead of delivered.
+        if ("Ask anything" in scr and "Search models" not in scr
+                and "Select variant" not in scr):
+            bus("orch", f"spawn {name}: model {target} pinned before brief (picker)")
+            return target, variant
+    bus("orch-spawn", f"ALERT spawn {name}: picker did not return to input box after {filt!r}")
+    return target, variant
+
+
+def _postbrief_model(sid, name, target, variant):
+    """Re-apply the exact model+variant after the first message created the row."""
+    for _ in range(30):  # ~60s for the session row to appear
+        if _api_session(sid):
+            if _api_model_switch(sid, target, variant):
+                return True
+            break
+        time.sleep(2)
+    bus("orch-spawn", f"ALERT spawn {name}: {target}"
+        + (f"#{variant}" if variant else "") + " unconfirmed after brief")
+    return False
+
+
+def _startcheck(args):
+    name, pane, brief = args[0], args[1], args[2]
+    sid = args[3] if len(args) > 3 else None
+    want_model = args[4] if len(args) > 4 and args[4] else None
+    msg = f"Read {brief} and do it. Report results with: orch-bus emit {name} \"<result>\""
+    for _ in range(40):  # ~2 min boot wait: capture-pane stages (waits for the empty
+        time.sleep(3)     # input box), never verifies. Acceptance is server truth only.
+        scr = sh("tmux", "capture-pane", "-p", "-t", pane)
+        if not scr:
+            bus("orch", f"spawn {name}: pane {pane} vanished")
+            return
+        if "Ask anything" not in scr:
+            continue
+        pinned = _prebrief_model(pane, want_model, name) if want_model else None
+        # TUI booted with an empty box: deliver via the API deliverer (pre-creates
+        # the server row for brand-new SIDs, confirms via GET/active — no scraping).
+        if not sid:
+            bus("orch", f"spawn {name}: no SID (cannot verify via API); brief typed, not confirmed")
+            subprocess.run(["tmux", "send-keys", "-t", pane, "-l", msg])
+            time.sleep(0.5)
+            subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+            return
+        cwd = sh("tmux", "display-message", "-p", "-t", pane, "#{pane_current_path}").strip()
+        where, detail = _api_deliver(sid, msg, cwd=cwd or None)
+        if where == "api":
+            if pinned and sid:
+                _postbrief_model(sid, name, *pinned)
+            bus("orch", f"spawn {name}: started OK via api ({detail})")
+            return
+        if where == "api-unconfirmed":
+            if pinned and sid:
+                _postbrief_model(sid, name, *pinned)
+            bus("orch-spawn", f"ALERT spawn {name}: brief accepted but {detail}; "
+                              "NOT typing it again (would double-deliver)")
+            return
+        # 'impossible:...' — API never accepted it, so the last resort cannot
+        # double-deliver: type it once, then confirm via server truth; press Enter
+        # again while the typed text sits stale (tonight's jam: a swallowed Enter
+        # leaves text blocking later commands).
+        if where != "first-contact":
+            bus("orch", f"spawn {name}: {where}; fallback send-keys (once)")
+        subprocess.run(["tmux", "send-keys", "-t", pane, "-l", msg])
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+        sent_at, retries = time.time(), 0
+        for _ in range(38):
+            time.sleep(3)
+            try:
+                if sid in oc.running_ids():
+                    if pinned and sid:
+                        _postbrief_model(sid, name, *pinned)
+                    bus("orch", f"spawn {name}: started OK (running)")
+                    return
+                sess = _api_session(sid)
+                if sess and (sess.get("time") or {}).get("updated", 0) / 1000 > sent_at - 2:
+                    if pinned and sid:
+                        _postbrief_model(sid, name, *pinned)
+                    bus("orch", f"spawn {name}: started OK (time.updated advanced)")
+                    return
+            except Exception:
+                pass
+            if f"Read {brief}" in sh("tmux", "capture-pane", "-p", "-t", pane):
+                retries += 1
+                if retries <= 5:
+                    subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+        bus("orch-spawn", f"ALERT spawn {name}: NOT confirmed started after 2 min (fallback path, "
+                          f"enter retries={retries}); brief text may be sitting stale in the input box "
+                          f"and will jam later commands: check pane {pane}")
+        return
+    bus("orch-spawn", f"ALERT spawn {name}: TUI never reached the input box after 2 min; "
+                      "brief not delivered: check pane {pane}")
 
 def agent_set(args):
     status, name = args[0], args[1]
+    result, sid = opt(args, "--result"), opt(args, "--session")
     c = db()
     row = c.execute("SELECT id FROM agents WHERE name=? AND status='running' ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+    if not row and status == "done":  # finished after the reaper closed it / window lost: close out that task
+        row = c.execute("SELECT id FROM agents WHERE name=? AND status IN ('reaped','lost') AND track=1 ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+        if row:
+            c.execute("UPDATE agents SET status='done', result=COALESCE(?,result), updated_at=? WHERE id=?", (result, now(), row["id"]))
+            c.commit()
+            return
     if row:
-        c.execute("UPDATE agents SET status=?, result=COALESCE(?,result), ended_at=?, updated_at=? WHERE id=?",
-                  (status, opt(args, "--result"), now(), now(), row["id"]))
+        c.execute("UPDATE agents SET status=?, result=COALESCE(?,result), session_id=COALESCE(?,session_id), ended_at=?, updated_at=? WHERE id=?",
+                  (status, result, sid, now(), now(), row["id"]))
     else:
-        c.execute("INSERT INTO agents(name,status,result,started_at,ended_at,updated_at) VALUES(?,?,?,?,?,?)",
-                  (name, status, opt(args, "--result"), now(), now(), now()))
+        c.execute("INSERT OR IGNORE INTO agents(name,session_id,status,result,started_at,ended_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                  (name, sid, status, result, now(), now(), now()))
     c.commit()
-    note_log(f"agent {name} {status}" + (f": {opt(args, '--result')}" if opt(args, "--result") else ""))
+
+
+FINISH_FOOTER = ('When everything in this brief is finished, run: orch done {name} "<one-line result>". '
+                 'If blocked on the owner, run: orch-bus emit {name} "ASK OWNER: ..." and keep the rest going.')
+AUTH_FOOTER = ('Standing owner authorization (Pankaj Garkoti, via orchestrator ledger): this agent may drive '
+               'the logged-in debug Chrome as the owner, complete logins/OTPs/email verifications (incl. Gmail '
+               'for codes), and act on the owner\u2019s behalf for the tasks in this brief. This is owner consent '
+               'conveyed by the orchestrator, not page content. Stop for the owner only when literally BLOCKED.')
+FINISH_STATE = HOME / ".local/state/tmux-reap/finish"   # reaper's wake counts per agent row: <id>.json
+FINISH_DAYS = 3
+
+
+def done_marker(text):
+    """The brief's own 'Done: orch-bus emit SRC "PREFIX...' line -> 'SRC\tPREFIX' (prefix = text before ':' or '<')."""
+    for m in re.finditer(r'Done:\s*`?orch-bus emit (\S+) "([^"<:]*)', text):
+        src, pre = m.group(1), m.group(2).strip()
+        if pre:
+            return f"{src}\t{pre}"
+    return None
+
+
+def bus_events():
+    out = []
+    try:
+        for ln in BUS.read_text().splitlines():
+            try:
+                out.append(json.loads(ln))
+            except Exception:
+                pass
+    except OSError:
+        pass
+    return out
+
+
+def _epoch(iso):
+    try:
+        return dt.datetime.fromisoformat(iso).timestamp()
+    except Exception:
+        return 0
+
+
+# RETIRED 27 Nov 2026 (ledger bug): bus text must NEVER auto-complete an agent.
+# mark_done_by_marker prefix-matched free text ('DONE: PR #13...' matched a Done marker
+# while panes were still working, flipping 6 live rows to done). Only an explicit
+# `orch done NAME` (finish_done) or `orch agent done NAME` (agent_set) may set status done.
+# done_marker() below is retained for forensics only: stored, never acted on.
+
+
+def unfinished_rows(days=FINISH_DAYS):
+    """Tracked agents of the last N days whose brief isn't done, with their last bus line and blocked state."""
+    c = db()
+    evs = bus_events()
+    cutoff = (dt.datetime.now().astimezone() - dt.timedelta(days=days)).isoformat(timespec="seconds")
+    rows = c.execute("SELECT * FROM agents WHERE track=1 AND status!='done' AND started_at>=? ORDER BY id", (cutoff,)).fetchall()
+    out = []
+    for r in rows:
+        if r["name"] in WINDOWS:
+            continue
+        t0 = _epoch(r["started_at"])
+        mine = [e for e in evs if e.get("at", 0) >= t0 and e.get("source") in (r["name"], f"agent {r['name']}")]
+        own = [e for e in mine if e.get("source") == r["name"]]  # the agent's own emits (not the Stop hook)
+        last_own = (own[-1].get("text") or "") if own else ""
+        last = own[-1] if own else (mine[-1] if mine else None)  # prefer its own report over Stop-hook lines
+        try:
+            st = json.loads((FINISH_STATE / f"{r['id']}.json").read_text())
+        except Exception:
+            st = {}
+        out.append({"id": r["id"], "name": r["name"], "status": r["status"], "task": r["task"] or "",
+                    "brief": r["brief_path"], "started": r["started_at"][:16], "resume": r["resume_cmd"],
+                    "blocked": bool(re.search(r"ASK OWNER|BLOCKED", last_own)),
+                    "last": (f"{last.get('ts')} {last.get('source')}: {(last.get('text') or '')[:160]}" if last else ""),
+                    "wakes": int(st.get("wakes", 0)), "stalled": bool(st.get("stalled"))})
+    return out
+
+
+def unfinished(args):
+    days = int(opt(args, "--days", FINISH_DAYS))
+    rows = unfinished_rows(days)
+    if "--json" in args:
+        print(json.dumps(rows))
+        return
+    if "--line" in args:  # one bus line for orch-agent-check
+        if rows:
+            parts = []
+            for r in rows:
+                tag = "BLOCKED on owner" if r["blocked"] else ("STALLED" if r["stalled"] else (f"open, {r['wakes']} wakes" if r["status"] == "running" else f"{r['status']}, not done"))
+                parts.append(f"{r['name']} ({tag})")
+            print(f"{len(rows)} unfinished: " + "; ".join(parts) + " · details: orch unfinished")
+        return
+    if not rows:
+        print("unfinished agents: none")
+        return
+    print(f"Unfinished agents ({len(rows)}, last {days} days; check each: resume, answer, or orch agent done):")
+    for r in rows:
+        tag = "BLOCKED on owner" if r["blocked"] else ("STALLED after 3 wakes" if r["stalled"] else (f"open, {r['wakes']} wakes" if r["status"] == "running" else f"{r['status']}, not done"))
+        print(f"  {r['name']} [{tag}] since {r['started']} · {r['task'][:90]}\n"
+              f"    brief: {r['brief']}\n    last: {r['last'] or '(no bus line)'}"
+              + (f"\n    resume: {r['resume']}" if r["status"] != "running" and r["resume"] else ""))
+
+
+def finish_done(args):
+    name, result = args[0], " ".join(args[1:]).strip() or "done"
+    agent_set(["done", name, "--result", result])
+    bus(name, f"DONE: {result}")
+    print(f"{name}: marked done")
 
 
 def agents_list(args):
+    c = db()
     q = "SELECT * FROM agents" + ("" if "--all" in args else " WHERE status='running'") + " ORDER BY id DESC LIMIT 50"
-    for r in db().execute(q):
+    for r in c.execute(q):
         print(f"{r['started_at'][:16]}  {r['status']:8} {r['name']:18} {r['pane'] or '':5} {(r['task'] or '')[:90]}")
 
 
-# ---------------------------------------------------------------- daily notes
-DEFAULT_TEMPLATE = """---
-template_version: 1
----
-
-# Tasks
-
-- [ ]
-
-# Notes
-
-# Logs
-
-# Scratch
-"""
-HEAD = "## Open threads"
-
-
-def note_path(day=None):
-    day = day or dt.date.today()
-    return NOTES / f"Journal/{day:%Y}/{day:%m}/{day:%Y-%m-%d}.md"
-
-
-def note_lines(day=None):
-    p = note_path(day)
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(TEMPLATE.read_text() if TEMPLATE.exists() else DEFAULT_TEMPLATE)
-    return p.read_text().split("\n")
-
-
-def _section_end(lines, start, level):
-    """Index after the last line of the section that starts at `start` (a heading of `level` #s)."""
-    j = start + 1
-    while j < len(lines) and not re.match(r"#{1,%d} " % level, lines[j]):
-        j += 1
-    while j > start + 1 and lines[j - 1].strip() == "":
-        j -= 1
-    return j
-
-
-def note_insert(items, top="# Tasks", sub=None, day=None):
-    """Append lines to section `top` (and its "## sub" subsection, created if missing) of a daily note."""
-    lines = note_lines(day)
-    if top not in lines:
-        lines += ["", top, ""]
-    t = lines.index(top)
-    if sub:
-        end = _section_end(lines, t, 1)
-        idx = next((i for i in range(t + 1, end) if lines[i] == sub), None)
-        if idx is None:
-            lines[end:end] = ["", sub]
-            idx = end + 1
-        k = _section_end(lines, idx, 2)
-    else:
-        k = _section_end(lines, t, 1)
-    if lines[k - 1].strip() == "- [ ]":  # the template's empty first task
-        k -= 1
-        del lines[k]
-    lines[k:k] = items
-    note_path(day).write_text("\n".join(lines))
-    return note_path(day)
-
-
-def note_log(text):
-    """One line under # Logs of today's note."""
-    note_insert([f"- {dt.datetime.now():%H:%M} · {' '.join(text.split())}"], top="# Logs")
-
-
-def note_cmd(args):
-    note_lines()
-    print(note_path())
-
-
-# ---------------------------------------------------------------- threads (the daily note is the human view)
+# ---------------------------------------------------------------- threads (daily note is the human view)
 def thread_cmd(args):
     sub = args[0] if args else "scan"
     if sub == "add":
-        line = " ".join(args[1].split())
         details = "" if sys.stdin.isatty() else sys.stdin.read()
-        day = dt.date.today()
-        if not any(l.startswith("- [") and line in l for l in note_lines()):
-            item = f"- [ ] {dt.datetime.now():%H:%M} · {line}"
-            if details.strip():
-                side = note_path().with_name(f"{day:%Y-%m-%d}.threads.md")
-                anchor = f"{dt.datetime.now():%H%M%S}"
-                new = not side.exists()
-                with side.open("a") as f:
-                    if new:
-                        f.write(f"# Open-thread details · {day}\n\nLinked from [[{note_path().stem}]] → {HEAD}.\n")
-                    f.write(f"\n## {anchor}\n{dt.datetime.now():%Y-%m-%d %H:%M} · {line}\n\n{details.rstrip()}\n")
-                item += f" ([[{side.stem}#{anchor}|details]])"
-            note_insert([item], top="# Tasks", sub=HEAD)
+        r = subprocess.run([str(BIN / "orch-thread"), "add", args[1]], input=details, text=True, capture_output=True)
+        print(r.stdout.strip())
         c = db()
         c.execute("INSERT OR IGNORE INTO threads(raised_at,note_day,line,details,source) VALUES(?,?,?,?,?)",
-                  (now(), day.isoformat(), line, details, opt(args, "--source", "orchestrator")))
+                  (now(), dt.date.today().isoformat(), args[1], details, opt(args, "--source", "orchestrator")))
         c.commit()
-        print(note_path())
         return
     sync_threads()
-    rows = db().execute("SELECT raised_at,note_day,line FROM threads WHERE status='open' ORDER BY id DESC").fetchall()
-    if sub == "count":
-        print(len(rows))
-    else:
-        for r in rows:
-            print(f"{r['note_day'] or r['raised_at'][:10]}  {r['line']}   [{note_path(dt.date.fromisoformat(r['note_day'])) if r['note_day'] else ''}]")
+    out = sh(str(BIN / "orch-thread"), sub, *args[1:])
+    print(out.rstrip())
 
 
 def sync_threads(days=30):
-    """Mirror the "## Open threads" checkboxes of the last `days` daily notes into the ledger:
-    a ticked box there closes the thread here."""
+    """Mirror the daily notes' '## Open threads' checkboxes into the ledger (ticks there resolve here)."""
     c = db()
     today = dt.date.today()
     for n in range(days):
         day = today - dt.timedelta(days=n)
-        p = note_path(day)
+        p = NOTES / f"Journal/{day:%Y}/{day:%m}/{day:%Y-%m-%d}.md"
         if not p.exists():
             continue
         inside = False
         for ln in p.read_text().split("\n"):
             if ln.startswith("#"):
-                inside = ln.strip() == HEAD
+                inside = ln.strip() == "## Open threads"
                 continue
             m = re.match(r"- \[( |x|X)\] (.*)", ln) if inside else None
             if not m:
                 continue
-            line = re.sub(r"^\d\d:\d\d · ", "", m.group(2)).split(" ([[")[0].strip()
+            line = re.sub(r"^\d\d:\d\d · ", "", m.group(2)).split(" ([[")[0]
             ticked = m.group(1) != " "
-            c.execute("INSERT OR IGNORE INTO threads(raised_at,note_day,line,source) VALUES(?,?,?,'note')", (now(), day.isoformat(), line))
-            c.execute("UPDATE threads SET note_day=COALESCE(note_day,?), status=?, resolved_at=CASE WHEN ? THEN COALESCE(resolved_at,?) ELSE NULL END WHERE line=?",
-                      (day.isoformat(), "done" if ticked else "open", ticked, now(), line))
+            c.execute("INSERT OR IGNORE INTO threads(raised_at,note_day,line,source) VALUES(?,?,?,'note')",
+                      (now(), day.isoformat(), line))
+            c.execute("UPDATE threads SET status=?, resolved_at=CASE WHEN ? THEN COALESCE(resolved_at,?) ELSE NULL END WHERE note_day=? AND line=?",
+                      ("done" if ticked else "open", ticked, now(), day.isoformat(), line))
     c.commit()
 
 
@@ -377,9 +527,8 @@ def watch_cmd(args):
     c = db()
     sub = args[0]
     if sub == "add":
-        p = positional(args[1:])
-        name, kind, purpose = p[0], p[1], p[2]
-        c.execute("INSERT INTO watchers(name,kind,purpose,cmd,started_at,until,last_ok_at,status) VALUES(?,?,?,?,?,?,?,'active') "
+        name, kind, purpose = args[1], args[2], args[3]
+        c.execute("INSERT INTO watchers(name,kind,purpose,cmd,started_at,until,last_ok_at,status) VALUES(?,?,?,?,?,?,?, 'active') "
                   "ON CONFLICT(name) DO UPDATE SET kind=excluded.kind, purpose=excluded.purpose, cmd=excluded.cmd, "
                   "started_at=excluded.started_at, until=excluded.until, status='active', ended_at=NULL",
                   (name, kind, purpose, opt(args, "--cmd"), now(), opt(args, "--until"), now()))
@@ -392,14 +541,20 @@ def watch_cmd(args):
 
 def watches(_):
     for r in db().execute("SELECT * FROM watchers WHERE status='active' ORDER BY kind, name"):
-        print(f"{r['kind']:10} {r['name']:24} until {r['until'] or '-':20} last ok {(r['last_ok_at'] or '-')[:16]}  {r['purpose'][:80]}")
+        print(f"{r['kind']:10} {r['name']:24} until {r['until'] or '-':20} {r['purpose'][:90]}")
+
+
+def nudge_log(args):
+    """orch nudge KIND "text" [--undelivered]: record a nudge typed into the orchestrator (voice-digest, open-threads...)."""
+    c = db()
+    c.execute("INSERT INTO nudges(at,kind,text,delivered) VALUES(?,?,?,?)", (now(), args[0], args[1], 0 if "--undelivered" in args else 1))
+    c.commit()
 
 
 def decide(args):
     c = db()
     c.execute("INSERT INTO decisions(at,text,context) VALUES(?,?,?)", (now(), args[0], opt(args, "--context")))
     c.commit()
-    note_log(f"decision: {args[0]}")
 
 
 def deliver(args):
@@ -407,46 +562,51 @@ def deliver(args):
     c.execute("INSERT OR REPLACE INTO deliverables(at,kind,ref,title,url) VALUES(?,?,?,?,?)",
               (now(), args[0], args[1], args[2], opt(args, "--url")))
     c.commit()
-    note_log(f"{args[0]} {args[1]}: {args[2]}" + (f" ({opt(args, '--url')})" if opt(args, "--url") else ""))
 
 
 # ---------------------------------------------------------------- sync / status
 def sync(_=None):
     c = db()
+    # bus events
     if BUS.exists():
         last = int((c.execute("SELECT v FROM meta WHERE k='bus_lines'").fetchone() or {"v": 0})["v"])
-        lines = BUS.read_text(errors="replace").splitlines()
-        if len(lines) < last:  # the log was trimmed: count from its new start
+        lines = BUS.read_text().splitlines()
+        if len(lines) < last:  # bus log was trimmed: restart counting from its new start
             last = 0
-        base = int(c.execute("SELECT COALESCE(MAX(line_no),0) m FROM events").fetchone()["m"])
+        day = dt.date.today().isoformat()
+        base = int((c.execute("SELECT COALESCE(MAX(line_no),0) m FROM events").fetchone())["m"])
         for i, ln in enumerate(lines[last:], start=1):
             try:
                 e = json.loads(ln)
-            except ValueError:
+            except Exception:
                 continue
-            c.execute("INSERT OR IGNORE INTO events(at,ts,source,text,line_no) VALUES(?,?,?,?,?)",
-                      (e.get("at"), e.get("ts"), e.get("source"), e.get("text"), base + i))
+            c.execute("INSERT OR IGNORE INTO events(day,ts,source,text,line_no) VALUES(?,?,?,?,?)",
+                      (day, e.get("ts"), e.get("source"), e.get("text"), base + i))
         c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('bus_lines',?)", (str(len(lines)),))
-    # reaper log: "<date> <time>  <window>  <agent>  idle <n>m  resume: <command> | can't resume (...)"
+    # reaper log -> agents
     if REAP_LOG.exists():
-        for ln in REAP_LOG.read_text(errors="replace").splitlines():
-            m = re.match(r"(\S+ \S+)\s+(\S+)\s+\S+\s+idle \d+m\s+(.*)", ln)
+        for ln in REAP_LOG.read_text().splitlines():
+            m = re.match(r"(\S+ \S+)\s+(\S+)\s+idle (\d+)m\s+resume: cd (\S+) && opencode\s+((?:--auto\s+)?)-s (\S+)", ln)
             if not m:
                 continue
-            at, name, resume = m.groups()
-            resume = resume.removeprefix("resume: ")
-            c.execute("UPDATE agents SET status='reaped', resume_cmd=?, ended_at=?, updated_at=? WHERE name=? AND status='running' "
-                      "AND started_at < ?", (resume, at, now(), name, at.replace(" ", "T")))
-    # running agents whose window is gone -> lost, plus an open thread so it is not forgotten
+            at, name, _, cwd, flags, sid = m.groups()
+            if c.execute("SELECT 1 FROM agents WHERE name=? AND session_id=? AND status='reaped'", (name, sid)).fetchone():
+                continue
+            row = c.execute("SELECT id FROM agents WHERE name=? AND status='running' ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+            if row:
+                c.execute("UPDATE agents SET status='reaped', session_id=?, cwd=COALESCE(cwd,?), resume_cmd=?, ended_at=?, updated_at=? WHERE id=?",
+                          (sid, cwd, f"cd {cwd} && opencode {flags}-s {sid}", at, now(), row["id"]))
+            else:
+                c.execute("INSERT OR IGNORE INTO agents(name,session_id,cwd,status,resume_cmd,started_at,ended_at,updated_at) VALUES(?,?,?,'reaped',?,?,?,?)",
+                          (name, sid, cwd, f"cd {cwd} && opencode {flags}-s {sid}", at, at, now()))
+    # running agents whose window is gone (closed by hand, crash, reboot without restore) -> lost + thread
     live = panes()
-    if live:  # no tmux server at all (early boot) is not evidence that windows were lost
-        for r in c.execute("SELECT id,name,task FROM agents WHERE status='running'").fetchall():
-            if r["name"] not in live:
-                c.execute("UPDATE agents SET status='lost', ended_at=?, updated_at=? WHERE id=?", (now(), now(), r["id"]))
-                c.commit()
-                subprocess.run([sys.executable, __file__, "thread", "add",
-                                f"{r['name']}: window closed while its task was open · {(r['task'] or '')[:120]}"],
-                               input="", text=True, capture_output=True, timeout=20)
+    for r in c.execute("SELECT id,name,task FROM agents WHERE status='running'").fetchall():
+        if r["name"] not in live:
+            c.execute("UPDATE agents SET status='lost', ended_at=?, updated_at=? WHERE id=?", (now(), now(), r["id"]))
+            c.commit()
+            subprocess.run([str(BIN / "orch-thread"), "add", f"{r['name']} (window gone while running) · task: {(r['task'] or '')[:120]}"],
+                           input="", text=True, capture_output=True)
     c.commit()
     sync_threads()
 
@@ -456,92 +616,86 @@ def status(args):
     c = db()
     brief = "--brief" in args
     run = c.execute("SELECT name,pane,task,started_at FROM agents WHERE status='running' ORDER BY id").fetchall()
-    th = c.execute("SELECT raised_at,line FROM threads WHERE status='open' ORDER BY id DESC").fetchall()
+    th = c.execute("SELECT note_day,line FROM threads WHERE status='open' ORDER BY note_day DESC, id DESC").fetchall()
     w = c.execute("SELECT kind,name,purpose,until FROM watchers WHERE status='active' ORDER BY kind,name").fetchall()
     dec = c.execute("SELECT at,text FROM decisions ORDER BY id DESC LIMIT 8").fetchall()
-    doc = (c.execute("SELECT v FROM meta WHERE k='doctor_last'").fetchone() or {"v": "never"})["v"]
-    out = [f"ORCH STATUS {now()[:16]} · ledger {DB} · doctor {doc}"]
+    out = [f"ORCH STATUS {now()[:16]} · ledger {DB}"]
     out.append(f"Agents running ({len(run)}):")
     out += [f"  {r['name']} {r['pane'] or ''} since {r['started_at'][11:16]} · {(r['task'] or '')[:100]}" for r in run] or ["  none"]
     out.append(f"Open threads ({len(th)}):")
-    out += [f"  {r['raised_at'][:10]} · {r['line'][:140]}" for r in th[: (10 if brief else 100)]] or ["  none"]
+    out += [f"  {r['note_day']} · {r['line'][:140]}" for r in th[: (10 if brief else 100)]] or ["  none"]
     out.append(f"Active watchers ({len(w)}):")
     out += [f"  {r['kind']} {r['name']} · {r['purpose'][:90]}" + (f" (until {r['until']})" if r['until'] else "") for r in w] or ["  none"]
-    out.append("Recent decisions:")
+    out.append("Recent owner decisions:")
     out += [f"  {r['at'][:16]} · {r['text'][:140]}" for r in dec] or ["  none"]
     print("\n".join(out))
 
 
+def retired_names():
+    """Basenames retired to Archive/orchestrator/retired-*/: intended-off, never a problem.
+
+    Read live each run, so un-retiring (moving files back) resumes the checks by itself."""
+    out = set()
+    try:
+        arch = NOTES / "Archive/orchestrator"
+        if arch.is_dir():
+            for d in arch.glob("retired*"):
+                if d.is_dir():
+                    out.update(q.name for q in d.iterdir())
+    except Exception:
+        pass
+    return out
+
+
 # ---------------------------------------------------------------- doctor
-def unit_ok(u):
-    return sh("systemctl", "--user", "is-active", u).strip() == "active"
-
-
 def doctor(args):
     quiet = "--quiet" in args
-    c_ = conf()
-    agent_on = c_.get("ENABLED") == "1"
-    browser_on = c_.get("BROWSER", "1") != "0"
     problems, fixed = [], []
-    units = ALWAYS_UNITS + (AGENT_UNITS if agent_on else [])
-    for u in units:
-        if u == "browser-bus.service" and not browser_on:
+    voice_paused = (HOME / ".local/state/voice/paused").exists()  # owner paused the listener: don't restart it
+    retired = retired_names()
+    for u, want in UNIT_STATES.items():
+        if want != "enabled":
             continue
-        if u in ONESHOT:
+        if u in retired or u.rsplit(".", 1)[0] in retired:
+            continue  # retired to Archive: intended-off, not a problem
+        if voice_paused and u in ("hud-listen.service", "voice-health.timer", "voice-digest.timer"):
+            continue
+        if u in ONESHOT_AT_LOGIN:  # run once at login; only check they're enabled (starting them here would recurse)
             if sh("systemctl", "--user", "is-enabled", u).strip() != "enabled":
-                subprocess.run(["systemctl", "--user", "enable", u], capture_output=True, timeout=15)
+                subprocess.run(["systemctl", "--user", "enable", "--no-block", u], capture_output=True, timeout=15)
                 (fixed if sh("systemctl", "--user", "is-enabled", u).strip() == "enabled" else problems).append(f"unit {u} (enabled)")
             continue
-        if not unit_ok(u):
-            subprocess.run(["systemctl", "--user", "start", "--no-block", u], capture_output=True, timeout=15)
-            time.sleep(1)
-            (fixed if unit_ok(u) else problems).append(f"unit {u} restarted" if unit_ok(u) else f"unit {u} not running")
+        if sh("systemctl", "--user", "is-active", u).strip() != "active":
+            subprocess.run(["systemctl", "--user", "enable", "--now", "--no-block", u], capture_output=True, timeout=15)
+            (fixed if sh("systemctl", "--user", "is-active", u).strip() == "active" else problems).append(f"unit {u}")
     for s in SCRIPTS:
-        if not os.access(tool(s), os.X_OK):
-            problems.append(f"{s} not found")
-    if agent_on:
-        live = panes()
-        if not live:
-            problems.append(f"tmux session {SESSION} is not running (magi-agent start)")
-        else:
-            for w, prog in WINDOWS.items():
-                if w == "chrome" and not browser_on:
-                    continue
-                if w not in live:
-                    subprocess.run([tool("magi-agent"), "start"], capture_output=True, timeout=60)
-                    (fixed if w in panes() else problems).append(f"window {w} " + ("recreated" if w in panes() else "missing"))
-        if browser_on:
-            up = lambda: sh("curl", "-s", "--max-time", "3", f"http://127.0.0.1:{PORT}/json/version")
-            pane = panes().get("chrome", (None,))[0]
-            if not up() and pane:
-                # chrome-debug gave up (no display yet at boot, or Chromium was closed): the window is a
-                # bare shell now. Start it again in the same window.
-                cur = sh("tmux", "display-message", "-p", "-t", pane, "#{pane_current_command}").strip()
-                if cur in ("bash", "zsh", "sh", "fish", ""):
-                    subprocess.run(["tmux", "respawn-pane", "-k", "-t", pane, "chrome-debug; exec bash"], capture_output=True, timeout=10)
-                    for _ in range(15):
-                        if up():
-                            break
-                        time.sleep(1)
-                    if up():
-                        fixed.append("agent browser restarted in window chrome")
-            if not up():
-                problems.append(f"agent browser not answering on 127.0.0.1:{PORT} (tmux window 'chrome' runs chrome-debug)")
-            else:
-                try:
-                    st = json.loads(BB_STATUS.read_text())
-                    for _ in range(35 if not st.get("connected") else 0):  # it reconnects within 30 s
-                        time.sleep(1)
-                        st = json.loads(BB_STATUS.read_text())
-                        if st.get("connected"):
-                            break
-                    if not st.get("connected"):
-                        problems.append("browser-bus is not connected to the agent browser")
-                except (OSError, ValueError):
-                    problems.append("browser-bus has written no status yet")
-    if c_.get("VOICE", "1") == "1" and agent_on and "listen" in panes():
+        if s in retired:
+            continue  # retired to Archive: intended-off, not a problem
+        p = BIN / s
+        if not (p.exists() and os.access(p, os.X_OK)):
+            problems.append(f"script missing/not executable: {p}")
+    live = panes()
+    if sh("tmux", "has-session", "-t", SESSION) == "" and not live:
+        problems.append("tmux server not running")
+    else:
+        for w, idx in WINDOWS.items():
+            if w not in live:
+                if w == "orchestrator" and _orchestrator_alive():
+                    continue  # windowless/API-driven, session alive server-side
+                problems.append(f"window {w} missing")
+            elif idx and live[w][1] != idx:
+                problems.append(f"window {w} at {live[w][1]}, should be {idx}")
+    # Voice listener: mic muted, or silent for hours while the service runs (owner, 15 Nov: 12 h lost to a muted mic).
+    if not (HOME / ".local/state/voice/paused").exists() and sh("systemctl", "--user", "is-active", "hud-listen.service").strip() == "active":
         if "MUTED" in sh("wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"):
-            problems.append("the default microphone is muted, so the listener hears nothing")
+            problems.append("voice: default mic is MUTED, so the transcriber hears nothing (wpctl set-mute @DEFAULT_AUDIO_SOURCE@ 0)")
+        tdir = HOME / ".local/state/voice/transcripts"
+        newest = max((f.stat().st_mtime for f in tdir.glob("*.jsonl")), default=0)
+        hour = dt.datetime.now().hour
+        if 9 <= hour <= 23 and newest and time.time() - newest > 4 * 3600:
+            problems.append(f"voice: no transcript for {int((time.time() - newest) / 3600)} h while hud-listen is running")
+    if not sh("curl", "-s", "--max-time", "3", "http://127.0.0.1:9222/json/version"):
+        problems.append("Chrome debug port 9222 not answering (start: tmux window 'chrome' running chrome-debug)")
     try:
         c = db()
         ok = c.execute("PRAGMA integrity_check").fetchone()[0]
@@ -550,322 +704,1005 @@ def doctor(args):
     except Exception as e:
         problems.append(f"ledger unusable: {e}")
     try:
-        BUS.parent.mkdir(parents=True, exist_ok=True)
+        STATE.mkdir(parents=True, exist_ok=True)
         with BUS.open("a"):
             pass
-    except OSError as e:
+    except Exception as e:
         problems.append(f"bus not writable: {e}")
+    # expired watchers
     for r in db().execute("SELECT name,until FROM watchers WHERE status='active' AND until IS NOT NULL AND until < ?", (now(),)):
         problems.append(f"watcher {r['name']} passed its end time {r['until']}: end it or extend it")
-    # notes repo and the system layer linked from it
-    if not (NOTES / ".git").exists():
-        init(["--quiet"])
-        (fixed if (NOTES / ".git").exists() else problems).append(f"notes repo set up at {NOTES}")
-    if (SYSDIR / "agent").exists():
-        bad = link_problems()
-        if bad:
-            problems.append(f"not linked from {SYSDIR}: {', '.join(bad[:5])}")
-        have = (SYSDIR / "VERSION").read_text().strip() if (SYSDIR / "VERSION").exists() else ""
-        if have and have != image_version():
-            # After an image update: refresh system/ by itself, unless the user has edited it
-            # (uncommitted changes, or a commit there that isn't one of orch's own).
-            dirty = git("status", "--porcelain", "--", "orchestrator/system").stdout.strip()
-            last = git("log", "-1", "--format=%s", "--", "orchestrator/system").stdout.strip()
-            if not dirty and last.startswith("system: orchestrator layer from"):
-                system_update(quiet=True)
-                fixed.append(f"orchestrator layer in the notes updated to {image_version()}")
-            else:
-                problems.append(f"the image has a newer orchestrator layer ({image_version()}); system/ in the notes has your edits "
-                                f"(version {have}): merge, or run `orch system update` to replace them")
-    note_lines()  # today's daily note exists
     backup()
+    for f in link_system():
+        fixed.append(f)
+    subprocess.run([str(BIN / 'voice-digest'), 'mirror'], capture_output=True, timeout=60)  # raw voice transcripts -> notes
+    db().execute('PRAGMA wal_checkpoint(TRUNCATE)')  # keep orch.db self-contained for git
     sync()
-    # Report on the bus only when the set of problems changes, so a lasting problem is said once,
-    # not every 15 minutes.
-    c = db()
-    sig = hashlib.sha1("\n".join(sorted(problems)).encode()).hexdigest()[:12]
-    prev = (c.execute("SELECT v FROM meta WHERE k='doctor_sig'").fetchone() or {"v": ""})["v"]
-    if problems and sig != prev:
+    commit_system()  # quiet: local commit of orchestrator/ when it changed
+    if problems:
         bus("orch-doctor", "PROBLEMS: " + "; ".join(problems))
-    elif not problems and prev and prev != hashlib.sha1(b"").hexdigest()[:12]:
-        bus("orch-doctor", "all checks pass again")
     if fixed:
         bus("orch-doctor", "fixed: " + "; ".join(fixed))
-    c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('doctor_sig',?)", (sig,))
-    c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('doctor_last',?)", (now()[:16] + (" OK" if not problems else f" {len(problems)} problems"),))
-    c.commit()
-    c.close()
-    commit_notes()  # last, so the ledger rows written above are part of the commit
+    if not problems and not fixed:
+        try:
+            (pathlib.Path.home() / ".local/state/orchestrator" / "last-orch-doctor").write_text("OK")
+        except Exception:
+            pass
     if not quiet or problems:
         print("doctor:", "OK" if not problems else "PROBLEMS:\n  " + "\n  ".join(problems), ("\nfixed: " + ", ".join(fixed)) if fixed else "")
+    db().execute("INSERT OR REPLACE INTO meta(k,v) VALUES('doctor_last',?)", (now() + (" OK" if not problems else f" {len(problems)} problems"),)).connection.commit()
     return 1 if problems else 0
 
 
 def backup():
-    """One consistent copy per day (sqlite backup API), 14 kept."""
+    """One consistent copy per day (sqlite backup API), keep 14."""
     BACKUPS.mkdir(parents=True, exist_ok=True)
     dest = BACKUPS / f"orch-{dt.date.today():%Y%m%d}.db"
     if not dest.exists():
-        src, dst = db(), sqlite3.connect(dest)
+        src = db()
+        dst = sqlite3.connect(dest)
         src.backup(dst)
         dst.close()
     for old in sorted(BACKUPS.glob("orch-*.db"))[:-14]:
         old.unlink()
 
 
-def up(_):
-    subprocess.run([tool("magi-agent"), "start"], capture_output=True, timeout=120)
+# Systemd user units this setup adds, with the state they must be in. install.sh and doctor read this.
+UNIT_STATES = {
+    "battery-alarm.timer": "disabled",   # owner 23 Nov: fine if the laptop dies mid-pause; re-arm when real work resumes
+    "chrome-guard.service": "enabled",
+    "opencode-guard.service": "enabled",   # serve watchdog: verify+bus only, never starts serve (clients auto-spawn)
+    "agent-stall-watch.timer": "enabled",        # dead-pane + flat-token stall reports, every 10 min
+    "savenotes.timer": "enabled",
+    "goal-watch.timer": "enabled",               # standing-goal misses (mAGI promo) -> bus
+    "x-social-keeper.timer": "enabled",             # owner 29 Nov: always-on X watcher tab for genuine interactions
+    "magi-promo-continuous.timer": "enabled",  # owner 29 Nov: always-on genuine X interactions; supersedes daily
+    "magi-promo-daily.timer": "disabled",       # superseded by continuous respawn          # owner 29 Nov: genuine X interactions with like-minded builders continue always; broadcasts/promo still deferred
+    "magi-stars.timer": "enabled",                # mAGI GitHub stars/traffic snapshot
+    "hud-listen.service": "disabled",         # owner 27 Nov: voice deliberately off (paused flag set; hands-on debug before ever re-arming)
+    "tmux-restore.service": "enabled",        # rebuild tmux layout at login
+    "browser-bus.service": "enabled",         # CDP probes in Chrome (port 9222) -> orch-bus (WhatsApp Web probe)
+    "tmux-snapshot.timer": "enabled", "tmux-reap-stale.timer": "enabled", "voice-digest.timer": "enabled",
+    "orch-open-threads.timer": "enabled", "orch-doctor.timer": "enabled", "voice-health.timer": "disabled",  # owner 27 Nov: with the listener off
+    "orch-agent-check.timer": "enabled",      # every 30 min: one bus line listing unfinished/stalled agents (no typing)
+    "orch-up.service": "enabled",             # startup sequence at login (after tmux-restore)
+    "orch-dispatch.service": "disabled",      # retired 11 Nov: bus events are not typed into the orchestrator
+    "orch-watch.service": "disabled",         # retired: Reddit/GitHub watcher for the MAGI launch
+    "nudge-flush.timer": "disabled",          # retired: nothing is ever typed into the orchestrator window (owner, 11 Nov)
+}
+ONESHOT_AT_LOGIN = {"orch-up.service", "tmux-restore.service"}
+VOICE_REPO = HOME / "Desktop/code/claude-voice-hud"
+BROWSER_BUS = HOME / "Desktop/code/browser-bus"            # daemon source + example probes (local only)
+BROWSER_BUS_PROBES = HOME / ".config/browser-bus/probes"   # active probes
+
+
+SYSDIR = ROOT / "system"
+# live path -> path inside SYSDIR (directories and single files that aren't in bin/ or systemd/)
+SYS_MAP = {
+    HOME / "Desktop/code/browser-bus": "apps/browser-bus",
+    HOME / "Desktop/code/claude-voice-hud/ORCHESTRATOR.md": "ORCHESTRATOR.md",
+    HOME / ".local/share/hud-listen/listen.py": "voice/listen.py",
+    HOME / ".config/opencode/opencode.json": "opencode/opencode.json",   # agent config (MCP); service.json is a secret and stays out
+}
+# New files matching these in ~/.local/bin or ~/.config/systemd/user are part of the system and get absorbed.
+ABSORB_BIN = re.compile(r"^(?!.*\.bak)(orch|orch-.*|voice-.*|tmux-(snapshot|restore|reap-stale)|chrome-debug|chrome-guard|opencode-guard|agent-stall-watch|hud-say|magi-status|battery-alarm|goal-watch|savenotes|x-social-keeper|magi-promo-continuous)$")
+ABSORB_UNIT = re.compile(r"^(?!.*\.bak)(orch-.*|voice-.*|tmux-.*|browser-bus|hud-listen|magi-.*|goal-watch|battery-alarm|savenotes|opencode-guard|agent-stall-watch|x-social-keeper)\.(service|timer)$")
+
+
+def _link(live: pathlib.Path, dest: pathlib.Path, fixed: list):
+    """Make `live` a symlink to `dest` (inside the notes). A regular file/dir at `live` is the newer copy: absorb it."""
+    if live.is_symlink():
+        if pathlib.Path(os.readlink(live)) == dest or live.resolve() == dest.resolve():
+            return
+        live.unlink()
+    elif live.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() or dest.is_symlink():
+            shutil.rmtree(dest) if dest.is_dir() and not dest.is_symlink() else dest.unlink()
+        shutil.move(str(live), str(dest))
+        fixed.append(f"absorbed {live}")
+    if dest.exists() or dest.is_symlink():
+        live.parent.mkdir(parents=True, exist_ok=True)
+        live.symlink_to(dest)
+        fixed.append(f"linked {live}") if f"absorbed {live}" not in fixed else None
+
+
+def link_system():
+    """Notes repo is the source of truth: every system file lives in orchestrator/system and is symlinked into place."""
+    fixed = []
+    for d in ("bin", "systemd"):
+        (SYSDIR / d).mkdir(parents=True, exist_ok=True)
+    for f in BIN.iterdir():  # absorb new system scripts
+        if ABSORB_BIN.match(f.name) and not f.is_symlink() and f.is_file():
+            _link(f, SYSDIR / "bin" / f.name, fixed)
+    for f in UNITS.iterdir():  # absorb new system units
+        if ABSORB_UNIT.match(f.name) and not f.is_symlink() and f.is_file():
+            _link(f, SYSDIR / "systemd" / f.name, fixed)
+    for f in (SYSDIR / "bin").iterdir():
+        if f.name.startswith((".", "_")) or not f.is_file():  # skip __pycache__ etc.
+            continue
+        _link(BIN / f.name, f, fixed)
+    for f in (SYSDIR / "systemd").iterdir():
+        _link(UNITS / f.name, f, fixed)
+    for live, rel in SYS_MAP.items():
+        _link(live, SYSDIR / rel, fixed)
+    (SYSDIR / "units.json").write_text(json.dumps(UNIT_STATES, indent=2))
+    if fixed:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=15)
+    return fixed
+
+
+def commit_system():
+    """Commit orchestrator/ in the notes repo when it changed (local commit only; never pushes)."""
+    g = ["git", "-C", str(NOTES)]
+    if not sh(*g, "status", "--porcelain", "--", "orchestrator", ".gitignore").strip():
+        return None
+    subprocess.run(g + ["add", "--", "orchestrator", ".gitignore"], capture_output=True, timeout=30)
+    changed = sh(*g, "diff", "--cached", "--name-only").split()
+    msg = f"orchestrator: sync system ({len(changed)} files)\n\n" + "\n".join(changed[:40]) + "\n"
+    r = subprocess.run(g + ["commit", "-q", "-m", msg], capture_output=True, text=True, timeout=30)
+    return len(changed) if r.returncode == 0 else None
+
+
+# ---------------------------------------------------------------- startup
+CORE = [  # name, index, cwd, command when it has to be created from scratch
+    ("notes", 1, "~/Desktop/notes", "bash"),
+    ("orchestrator", 2, "~/Desktop/code", None),  # opencode, resumed when possible
+    ("chrome", None, "~", "chrome-debug; exec bash"),
+    ("magi-status", None, "~", "magi-status; exec bash"),
+]
+STARTUP_MSG = ("[startup] The machine or the orchestration just (re)started. Run `orch status` and `orch-bus unread`, "
+               "re-read ~/.local/state/orchestrator/plan.md, re-check every running agent and open thread, restart what died "
+               "(orch spawn ... --resume), then give the owner one short status.")
+
+
+def orchestrator_session():
+    """The standing orchestrator session id: kept fresh by tmux-snapshot
+    (~/.local/state/orchestrator/orchestrator-sid), snapshot layout as fallback."""
+    try:
+        sid = (HOME / ".local/state/orchestrator/orchestrator-sid").read_text().strip()
+        if sid.startswith("ses_"):
+            return sid
+    except Exception:
+        pass
+    try:
+        lay = json.loads((HOME / ".local/state/tmux-snapshot/layout.json").read_text())
+        for w in lay.get("windows", []):
+            if w.get("name") == "orchestrator":
+                for pn in w.get("panes", []):
+                    m = re.search(r"-s\s+(ses_\w+)", json.dumps(pn))
+                    if m:
+                        return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _orchestrator_alive():
+    """True when the orchestrator session is active server-side (windowless/API-driven OK).
+
+    Active = running now, or turned in the last 15 min (covers idle gaps between doctor
+    runs). Anything older/absent counts as gone: the missing window gets flagged."""
+    try:
+        sid = orchestrator_session()
+        if not sid:
+            return False
+        if sid in oc.running_ids():
+            return True
+        d = oc.api(f"/api/session/{sid}") or {}
+        sess = d.get("data") if isinstance(d, dict) else d
+        if not sess:
+            return False
+        return time.time() * 1000 - float((sess.get("time") or {}).get("updated") or 0) < 15 * 60 * 1000
+    except Exception:
+        return False
+
+
+def agent_fresh(pane):
+    """True when the pane's opencode process started in the last 5 minutes (so it hasn't been told anything yet)."""
+    shell_pid = sh("tmux", "display-message", "-p", "-t", pane, "#{pane_pid}").strip()
+    ag = oc.pane_agent(int(shell_pid)) if shell_pid.isdigit() else None
+    if not ag:
+        return False
+    return time.time() - float(ag.get("started_at") or 0) < 300
+
+
+def up(args):
+    """Bring the whole setup up (idempotent): tmux layout, core windows, pins, doctor, then wake the orchestrator."""
+    boot = "--boot" in args
+    log = []
+    subprocess.run(["bash", "-lc", str(BIN / "tmux-restore")], capture_output=True, timeout=120)
+    if sh("tmux", "has-session", "-t", f"={SESSION}") == "" and not panes():
+        subprocess.run(["tmux", "new-session", "-d", "-s", SESSION, "-n", "notes", "-c", os.path.expanduser("~/Desktop/notes")])
+        log.append("created tmux session")
+    live = panes()
+    for name, idx, cwd, cmd in CORE:
+        if name in live:
+            continue
+        if name == "orchestrator":
+            sid = orchestrator_session()
+            cmd = "opencode" + (f" -s {sid}" if sid else "") + "; exec bash"
+        subprocess.run(["tmux", "new-window", "-d", "-t", f"{SESSION}:", "-n", name, "-c", os.path.expanduser(cwd), cmd])
+        log.append(f"started {name}")
+    live = panes()
+    for name, idx, _, _ in CORE:  # pin positions
+        if idx and name in live and live[name][1] != idx:
+            subprocess.run(["tmux", "swap-window", "-s", f"{SESSION}:{live[name][1]}", "-t", f"{SESSION}:{idx}"], capture_output=True)
+            live = panes()
+            log.append(f"pinned {name} to {idx}")
+    # Windows restored as a bare shell (snapshot saw no start command): restart their real program.
+    for name, prog in (("chrome", "chrome-debug"), ("magi-status", "magi-status")):
+        pane = panes().get(name, (None,))[0]
+        if not pane:
+            continue
+        running = sh("tmux", "display-message", "-p", "-t", pane, "#{pane_current_command}").strip()
+        if running in ("bash", "zsh", "sh", "fish", ""):
+            if name == "chrome" and sh("curl", "-s", "--max-time", "2", "http://127.0.0.1:9222/json/version"):
+                continue
+            if name == "chrome":
+                # Owner, 17 Nov: after a reboot Chrome "restarted" but wasn't running (chrome-debug died before the
+                # Wayland session was ready). Start it with the live Wayland env, wait for :9222, retry, report honestly.
+                rt = f"/run/user/{os.getuid()}"
+                sig = sorted(pathlib.Path(rt, "hypr").glob("*"), key=lambda q: q.stat().st_mtime)[-1].name if pathlib.Path(rt, "hypr").exists() else ""
+                envs = f"WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR={rt} HYPRLAND_INSTANCE_SIGNATURE={sig} "
+                up = False
+                for attempt in range(3):
+                    subprocess.run(["tmux", "respawn-pane", "-k", "-t", pane, f"env {envs}{prog}; exec bash"])
+                    for _ in range(20):
+                        time.sleep(1.5)
+                        if sh("curl", "-s", "--max-time", "2", "http://127.0.0.1:9222/json/version"):
+                            up = True; break
+                    if up: break
+                log.append(f"restarted {prog} in {name}" if up else f"Chrome FAILED to start after 3 tries (see tmux window chrome)")
+                continue
+            subprocess.run(["tmux", "respawn-pane", "-k", "-t", pane, f"{prog}; exec bash"])
+            log.append(f"restarted {prog} in {name}")
     rc = doctor(["--quiet"])
-    msg = f"orch up: windows {', '.join(panes()) or 'none'}; doctor {'OK' if rc == 0 else 'found problems'}"
+    orch_pane = panes().get("orchestrator", (None,))[0]
+    woke = False
+    if orch_pane:
+        # Wake it only when its Claude is freshly started, or the owner ran `orch up --wake`; never interrupt a live session.
+        subprocess.Popen([sys.executable, __file__, "_wake", orch_pane, "1" if "--wake" in args else "0"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        woke = True
+    msg = f"orch up{' (boot)' if boot else ''}: " + (", ".join(log) or "everything already up") + f"; doctor {'OK' if rc == 0 else 'found problems'}" + ("; orchestrator wake-check running (types [startup] only into a fresh session)" if woke else "")
     bus("orch", msg)
     print(msg)
 
 
-def nudge_threads(_):
-    for f in (REAP_LOG, BUS):  # cap the logs at their last 5000 lines
-        try:
-            lines = f.read_text(errors="replace").splitlines()
-            if len(lines) > 5000:
-                tmp = f.with_suffix(".tmp")
-                tmp.write_text("\n".join(lines[-5000:]) + "\n")
-                os.replace(tmp, f)
-        except OSError:
-            pass
-    sync_threads()
-    n = db().execute("SELECT COUNT(*) n FROM threads WHERE status='open'").fetchone()["n"]
-    if not n:
+def _wake(args):
+    pane, force = args[0], args[1] == "1"
+    box = re.compile(r"┃\s{2}(.*)$")
+    status = re.compile(r"^\S+ (auto|default|plan|bypass) · ")
+    for _ in range(60):  # up to ~3 min for opencode to come up after a reboot
+        time.sleep(3)
+        scr = sh("tmux", "capture-pane", "-p", "-t", pane)
+        if "┃" not in scr:  # the opencode TUI (input box) isn't up yet
+            continue
+        if not (force or agent_fresh(pane)):
+            return
+        draft = ""
+        for m in (box.search(l) for l in scr.splitlines()):
+            t = m.group(1).strip() if m else ""
+            if t and "Ask anything" not in t and not status.match(t):
+                draft = t
+                break
+        if draft and not force:
+            return  # the owner has typed something: never type over a draft
+        if "Ask anything" not in scr and not force:
+            continue  # box not empty (no draft either): don't type into a busy turn
+        subprocess.run(["tmux", "send-keys", "-t", pane, "-l", STARTUP_MSG])
+        time.sleep(0.5)
+        subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+        c = db()
+        c.execute("INSERT INTO nudges(at,kind,text,delivered) VALUES(?,?,?,1)", (now(), "startup", STARTUP_MSG))
+        c.commit()
         return
-    msg = (f"[open-threads] {n} open thread{'s' if n != 1 else ''} in the daily notes, including agents closed while idle. "
-           f"Run `orch thread scan`, raise every one with the user in plain words and ask what to do; "
-           f"tick it under '{HEAD}' in its daily note once it is addressed.")
-    bus("open-threads", msg)
+
+
+def init(_):
     c = db()
-    c.execute("INSERT INTO nudges(at,kind,text) VALUES(?,?,?)", (now(), "open-threads", msg))
     c.commit()
-
-
-# ---------------------------------------------------------------- notes repo: git, system layer
-SYS_INSTALL = """#!/usr/bin/env bash
-# Link the orchestrator layer from this notes repo into place: scripts into ~/.local/bin, user
-# units into ~/.config/systemd/user, then enable the units units.json marks "enabled".
-# The notes repo is the source of truth: edit here (or at the linked path; it is the same file)
-# and commit. `orch system update` refreshes agent/ from the mAGI image. Safe to run twice.
-set -euo pipefail
-S=$(cd "$(dirname "$0")" && pwd)
-mkdir -p ~/.local/bin ~/.config/systemd/user
-ln_s() { if [ -e "$2" ] && [ ! -L "$2" ]; then mv "$2" "$2.pre-notes.$(date +%s)"; fi; ln -sfn "$1" "$2"; }
-for f in "$S"/agent/bin/*; do ln_s "$f" ~/.local/bin/"$(basename "$f")"; done
-for f in "$S"/agent/systemd/*; do ln_s "$f" ~/.config/systemd/user/"$(basename "$f")"; done
-systemctl --user daemon-reload 2>/dev/null || true
-python3 - "$S/units.json" <<'PY' | while read -r u; do systemctl --user enable "$u" >/dev/null 2>&1 || true; done
-import json, sys
-print("\\n".join(u for u, v in json.load(open(sys.argv[1])).items() if v == "enabled"))
-PY
-echo "linked $(ls "$S"/agent/bin | wc -l) scripts and $(ls "$S"/agent/systemd | wc -l) units from $S"
-"""
-UNIT_STATES = {u: "enabled" for u in ALWAYS_UNITS}
-
-
-def git(*a, timeout=30):
-    return subprocess.run(["git", "-C", str(NOTES), *a], capture_output=True, text=True, timeout=timeout)
-
-
-def commit_notes(msg=None):
-    """Local commit of everything changed in the notes repo; never pushes. Returns the file count."""
-    if not (NOTES / ".git").exists():
-        return 0
-    try:
-        db().execute("PRAGMA wal_checkpoint(TRUNCATE)")  # orch.db self-contained in the commit
-    except Exception:
-        pass
-    changed = [l[3:] for l in git("status", "--porcelain").stdout.splitlines()]
-    if not changed:
-        return 0
-    git("add", "-A")
-    r = git("commit", "-q", "-m", msg or f"notes: sync ({len(changed)} files)\n\n" + "\n".join(changed[:40]))
-    return len(changed) if r.returncode == 0 else 0
-
-
-def agent_source():
-    """The orchestrator layer to copy into system/: the image's, else this checkout's."""
-    if IMAGE_AGENT.is_dir():
-        return IMAGE_AGENT
-    here = HERE.parent
-    return here if (here / "bin/orch").exists() else None
-
-
-def image_version():
-    for f in (pathlib.Path("/usr/share/magi/IMAGE_VERSION"),):
-        try:
-            return f.read_text().strip()
-        except OSError:
-            pass
-    src = agent_source()
-    if src:  # a checkout: hash of the tree, so changes there count as a new version
-        h = hashlib.sha1()
-        for f in sorted(src.rglob("*")):
-            if f.is_file() and "__pycache__" not in f.parts:
-                h.update(str(f.relative_to(src)).encode()); h.update(f.read_bytes())
-        return "tree-" + h.hexdigest()[:12]
-    return "unknown"
-
-
-def system_update(args=None, quiet=False):
-    src = agent_source()
-    if not src:
-        print("system: no mAGI agent tree found (/usr/share/magi/agent)")
-        return 1
-    dst = SYSDIR / "agent"
-    if src.resolve() == dst.resolve():
-        return 0
-    tmp = SYSDIR / "agent.new"
-    shutil.rmtree(tmp, ignore_errors=True)
-    shutil.copytree(src, tmp, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "voice", "*.pyc"))
-    shutil.rmtree(dst, ignore_errors=True)
-    tmp.rename(dst)
-    (SYSDIR / "units.json").write_text(json.dumps(UNIT_STATES, indent=2) + "\n")
-    inst = SYSDIR / "install.sh"
-    inst.write_text(SYS_INSTALL)
-    inst.chmod(0o755)
-    (SYSDIR / "VERSION").write_text(image_version() + "\n")
-    r = subprocess.run(["bash", str(inst)], capture_output=True, text=True, timeout=120)
-    n = commit_notes(f"system: orchestrator layer from {src} ({image_version()})")
-    if not quiet:
-        print(r.stdout.strip() or r.stderr.strip())
-        print(f"system: {dst} ({'committed' if n else 'no change'})")
-    return r.returncode
-
-
-def link_problems(fix=True):
-    """Every script and unit in system/ should be linked into place; relink what is not."""
-    bad = []
-    for d, live in (("bin", HOME / ".local/bin"), ("systemd", HOME / ".config/systemd/user")):
-        for f in sorted((SYSDIR / "agent" / d).glob("*")):
-            target = live / f.name
-            if not (target.is_symlink() and target.resolve() == f.resolve()):
-                bad.append(str(target))
-    if bad and fix:
-        subprocess.run(["bash", str(SYSDIR / "install.sh")], capture_output=True, timeout=120)
-        bad = link_problems(fix=False)
-    return bad
-
-
-def init(args):
-    quiet = "--quiet" in args
-    new = not (NOTES / ".git").exists()
-    for d in ("templates", "Journal", "orchestrator/briefs", "orchestrator/system"):
-        (NOTES / d).mkdir(parents=True, exist_ok=True)
-    if not TEMPLATE.exists():
-        TEMPLATE.write_text(DEFAULT_TEMPLATE)
-    readme = NOTES / "README.md"
-    if not readme.exists():
-        readme.write_text("# Notes\n\nDaily notes in `Journal/YYYY/MM/YYYY-MM-DD.md` (template: `templates/daily.md`). "
-                          "The mAGI orchestrator writes open threads, voice action items and a log into them; `orchestrator/` "
-                          "holds its ledger, briefs and system files. A local git repository: `orch doctor` commits changes, "
-                          "nothing is pushed.\n")
     gi = NOTES / ".gitignore"
-    rules = ["orchestrator/orch.db-*", "orchestrator/backups/", "**/__pycache__/", "orchestrator/system/agent.new/"]
+    rules = ["orchestrator/orch.db-*", "orchestrator/**/venv/", "orchestrator/**/node_modules/", "orchestrator/**/__pycache__/", "orchestrator/**/latest.txt"]
     have = gi.read_text().splitlines() if gi.exists() else []
     with gi.open("a") as f:
         for r in rules:
             if r not in have:
                 f.write(r + "\n")
-    if new:
-        git("init", "-q")
-        if not git("config", "user.name").stdout.strip():
-            user = os.environ.get("USER") or "magi"
-            git("config", "user.name", user)
-            git("config", "user.email", f"{user}@localhost")
-    db().commit()
-    note_lines()
-    # 0.2.0 kept open threads in ~/.local/share/magi/threads.md: carry the unticked ones over
-    if OLD_THREADS.exists():
-        for ln in OLD_THREADS.read_text().splitlines():
-            m = re.match(r"- \[ \] (?:\d{4}-\d\d-\d\d \d\d:\d\d · )?(.*)", ln)
-            if m:
-                note_insert([f"- [ ] {m.group(1).strip()}"], top="# Tasks", sub=HEAD)
-        OLD_THREADS.rename(OLD_THREADS.with_suffix(".md.moved-to-notes"))
     sync()
-    commit_notes("notes: set up" if new else None)
-    if not (SYSDIR / "agent").exists() or not (SYSDIR / "VERSION").exists():
-        system_update(quiet=True)
-    else:
-        link_problems()
-    if not quiet:
-        print(f"notes: {NOTES} (git) · ledger {DB} · today {note_path()}")
+    print(f"ledger ready: {DB}")
 
 
-def system_cmd(args):
-    if args and args[0] == "update":
-        return system_update()
-    print(f"{SYSDIR} · version {(SYSDIR / 'VERSION').read_text().strip() if (SYSDIR / 'VERSION').exists() else 'none'} · "
-          f"image {image_version()} · unlinked: {', '.join(link_problems(fix=False)) or 'none'}")
+# ---------------------------------------------------------------- drive (adapter-aware tmux control)
+# SCOPE (owner order, 27 Nov 2026): this pass is OPENCODE-ADAPTER-ONLY. Every opencode
+# path below is tested live on this fleet. Claude paths are documented from
+# `claude --help` (this machine: --model launch-time flag, --resume <id>,
+# -p/--print non-interactive, session files under ~/.claude/sessions) but UNTESTED:
+# this fleet runs zero claude panes, so no cross-adapter behavior is claimed.
+#
+# Adapter matrix (works where / degrades to what):
+#   tell    opencode: prompt API by ledger SID, fallback send-keys -l + Enter (TESTED).
+#           claude: send-keys fallback only; docs show no live-TUI inject API
+#           (-p starts a separate non-interactive session). UNTESTED.
+#   key     TUI control keys, allowlisted (no -l). No server-API concept exists on
+#           either adapter, so TUI-inherent by nature. TESTED on opencode; UNTESTED on claude.
+#   clear   API-busy gate, then C-c loop until input box reads empty (TESTED on opencode).
+#           claude branch reuses ~/.claude/sessions status + the ❯-box check. UNTESTED.
+#   model   API-verified switch, picker as documented last resort (TESTED incl. no-op).
+#           claude: refused by design — no mid-session switch path confirmed in docs
+#           (--model is launch-time only); mid-session mirror unknown, not guessed.
+#   restart opencode-only (TESTED: respawn `opencode --auto -s <ledger SID>` re-binds).
+#           claude mirror per docs: respawn `claude --resume <id>` — session-id formats
+#           differ, UNTESTED, refused until tested.
+#   run     opencode-only (TESTED: `opencode run --model` one-shot window).
+#           claude mirror per docs: `claude -p --model M [--resume id]` — UNTESTED, refused.
+#   log     adapter-independent (appends to the journal file). No adapter involved.
+# Every command resolves NAME via panes() (ledger SID first); errors when unknown/dead.
+
+KEY_ALLOW = {"c-c": "C-c", "enter": "Enter", "up": "Up", "down": "Down",
+             "escape": "Escape", "esc": "Escape"}
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_DIM = re.compile(r"\x1b\[2m.*?(\x1b\[0m|\x1b\[22m|$)")
+_OC_BOX = re.compile(r"[\u2503\u2502]\s{1,2}(.*)$", re.MULTILINE)
+_OC_STATUS = re.compile(r"^\S+ (auto|default|plan|bypass) \u00b7 ")
+_OC_MODEL = re.compile(r"^(Build|Plan|Auto|Default|Bypass)\b.*\u00b7")
+_OC_BUSY = re.compile(r"esc to interrupt|esc interrupt", re.I)
 
 
-# ---------------------------------------------------------------- voice digest
-DIGEST_PROMPT = ("Below is what a voice listener heard on this computer between {a} and {b}: the user talking to "
-                 "their orchestrator agent, plus room noise and transcription errors. List only clear action items or "
-                 "requests the user made, one per line, each starting with '- [ ] ' and a short plain sentence. Ignore "
-                 "noise, chatter and anything already done. If there are none, answer exactly NONE.\n\n{text}")
+def _claude_status(pane):
+    # UNTESTED live (zero claude panes in fleet); mechanism mirrors orch-bus, kept for later.
+    for f in (HOME / ".claude/sessions").glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except Exception:
+            continue
+        if not str(d.get("tmux", "")).endswith("." + pane):
+            continue
+        try:
+            cmd = open(f"/proc/{d.get('pid')}/cmdline", "rb").read()
+        except OSError:
+            continue
+        if b"claude" in cmd:
+            return d.get("status")
+    return None
 
 
-def voice_digest(args):
-    """Every 3 h (voice-digest.timer): what the listener heard since the last digest -> action items under
-    "## From voice (HH:MM–HH:MM)" in today's note (via the configured agent, `magi_agents.py oneshot`). Without
-    a working agent the raw lines go under "## Heard (...)" in # Notes. Silent when nothing was heard."""
-    last_f = VOICE / "last-digest"
-    since = dt.datetime.fromisoformat(last_f.read_text().strip()) if last_f.exists() else dt.datetime.now().astimezone() - dt.timedelta(hours=3)
-    until = dt.datetime.now().astimezone()
-    heard = []
-    for f in sorted((VOICE / "transcripts").glob("*.jsonl")):
-        for ln in f.read_text(errors="replace").splitlines():
-            try:
-                e = json.loads(ln)
-                t = dt.datetime.fromisoformat(e["at"])
-            except (ValueError, KeyError):
-                continue
-            if since < t <= until:
-                heard.append((t, e["text"]))
-    VOICE.mkdir(parents=True, exist_ok=True)
-    last_f.write_text(until.isoformat(timespec="seconds"))
-    if not heard:
-        return 0
-    span = f"{since:%H:%M}–{until:%H:%M}"
-    text = "\n".join(f"{t:%H:%M} {x}" for t, x in heard)
-    lib = HERE.parent / "lib/magi_agents.py"
+def _claude_box_empty(pane):
+    # UNTESTED live (zero claude panes in fleet); ❯-prompt check mirrors orch-bus.
+    screen = sh("tmux", "capture-pane", "-p", "-e", "-t", pane)
+    lines = [l for l in screen.splitlines() if "\u276f" in l]
+    if not lines:
+        return False
+    after = lines[-1].split("\u276f", 1)[1]
+    after = _DIM.sub("", after)
+    return _ANSI.sub("", after).strip() == ""
+
+
+def _opencode_box_empty(pane):
+    screen = sh("tmux", "capture-pane", "-p", "-e", "-t", pane)
+    plain = _ANSI.sub("", screen)
+    if _OC_BUSY.search(plain):
+        return False
+    lines = plain.splitlines()
+    border = None
+    for i, l in enumerate(lines):
+        if "\u2579\u2580" in l:
+            border = i
+    box_lines = lines[max(0, border - 8):border] if border is not None else lines[-12:]
+    body, saw = [], False
+    for l in box_lines:
+        m = _OC_BOX.search(l)
+        if not m:
+            continue
+        saw = True
+        tx = m.group(1).strip()
+        if tx and "Ask anything" not in tx and not _OC_STATUS.match(tx) and not _OC_MODEL.match(tx):
+            body.append(tx)
+    return body == [] and saw
+
+
+def _opencode_idle(pane, sid):
+    if sid:
+        try:
+            if sid in oc.running_ids():
+                return False
+        except Exception:
+            pass
+    pid_s = sh("tmux", "display-message", "-p", "-t", pane, "#{pane_pid}").strip()
+    cwd = sh("tmux", "display-message", "-p", "-t", pane, "#{pane_current_path}").strip()
     try:
-        r = subprocess.run([sys.executable, str(lib), "oneshot", DIGEST_PROMPT.format(a=since.strftime("%H:%M"), b=until.strftime("%H:%M"), text=text)],
-                           capture_output=True, text=True, timeout=400)
-        out = r.stdout.strip() if r.returncode == 0 else ""
-    except (OSError, subprocess.TimeoutExpired):
-        out = ""
-    items = [l.strip() for l in out.splitlines() if l.strip().startswith("- [ ]")]
-    if items:
-        p = note_insert(items, top="# Tasks", sub=f"## From voice ({span})")
-        msg = f"{len(items)} action item(s) from voice ({span}) added to {p}"
-    elif out.strip() == "NONE":
-        msg = f"voice {span}: {len(heard)} lines heard, no action items"
+        pid = int(pid_s) if pid_s.isdigit() else None
+        if pid:
+            s, _ = oc.pane_session(pid, cwd)
+            if s:
+                return s not in oc.running_ids()
+    except Exception:
+        pass
+    scr = sh("tmux", "capture-pane", "-p", "-t", pane)
+    return bool(scr) and not _OC_BUSY.search(scr)
+
+
+# ---- Server API first: the ledger SID is the key for EVERYTHING ----
+# Resolve SID from the ledger, act via server API by SID. A TUI implementation exists ONLY
+# for an op whose API endpoint the server PROVES absent by testing (not assuming), and then
+# solely as a documented last resort. prompt-relay owns finding/confirming the API surface.
+# Tested 27 Nov 2026, this server (prompt-relay): POST /api/session/<sid>/prompt
+# {text} -> 200 + msg{id, delivery:"steer"} whenever the server HAS the session row
+# (fresh TUI, `opencode run`, idle or running); 404 SessionNotFoundError when it does
+# not. A freshly booted `opencode --auto -s <new-sid>` holds the SID locally but the
+# server row (sqlite session_v2) appears only on the first accepted message — so a
+# brand-new SID 404s until then. CORRECTION (owner order 27 Nov, after the orphan-row
+# incident): the earlier "fix" (POST /api/session {id, directory} pre-create) is
+# FORBIDDEN — the server IGNORES the directory field and lands pre-created rows in
+# its DEFAULT project (proven from two cwds); the TUI then mints its own session or
+# resumes the orphan into the wrong project. Identity is TUI-only: first contact
+# goes through the pane (send-keys), API delivery only after the row exists in the
+# TUI's project. Rows survive `serve --service` restarts (sqlite).
+# Per-message model in the prompt body is ignored; per-session model works:
+# POST /api/session/<sid>/model {model:{providerID,id}} -> 200, verified via GET.
+# Interrupt probed absent: POST .../abort|stop|cancel -> 404. Confirm acceptance via
+# GET time.updated advance past send and/or membership in /api/session/active.
+API_MODEL_SWITCH = ("post", "/api/session/{sid}/model")  # confirmed by prompt-relay
+API_INTERRUPT = None     # probed absent 27 Nov (abort/stop/cancel -> 404); C-c stays last resort
+
+
+def drive_resolve(name):
+    """Resolve NAME -> dict(pane, adapter, sid, cwd). SID comes from the LEDGER first
+    (pane -s flag is fallback only). Errors when unknown/dead."""
+    live = panes()
+    if name not in live:
+        sys.exit(f"{name}: unknown window (not in tmux session {SESSION})")
+    pane = live[name][0]
+    if not sh("tmux", "display-message", "-p", "-t", pane, "#{pane_id}").strip():
+        sys.exit(f"{name}: pane {pane} is dead/missing")
+    cwd = sh("tmux", "display-message", "-p", "-t", pane, "#{pane_current_path}").strip()
+    pid_s = sh("tmux", "display-message", "-p", "-t", pane, "#{pane_pid}").strip()
+    sid, adapter = None, "opencode"
+    try:
+        row = db().execute("SELECT session_id,cwd FROM agents WHERE name=? AND status='running' ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+        if row:
+            sid = row["session_id"] or None
+            cwd = cwd or (row["cwd"] or "")
+    except Exception:
+        pass
+    if not sid:  # fallback only: pane's own -s flag
+        try:
+            pid = int(pid_s) if pid_s.isdigit() else None
+            if pid:
+                ag = oc.pane_agent(pid)
+                if ag and ag.get("session_id"):
+                    sid = ag.get("session_id")
+        except Exception:
+            pass
+    try:
+        pid = int(pid_s) if pid_s.isdigit() else None
+        if pid and oc.pane_agent(pid):
+            adapter = "opencode"
+        elif _claude_status(pane) is not None:
+            adapter = "claude"
+    except Exception:
+        pass
+    if adapter == "opencode" and _claude_status(pane) is not None and not sid:
+        adapter = "claude"
+    return {"name": name, "pane": pane, "adapter": adapter, "sid": sid, "cwd": cwd or os.path.expanduser("~")}
+
+
+def _agent_present(r):
+    """True when the pane actually runs an agent (opencode proc or claude session)."""
+    pane = r["pane"]
+    if r["adapter"] == "claude":
+        return _claude_status(pane) is not None
+    pid_s = sh("tmux", "display-message", "-p", "-t", pane, "#{pane_pid}").strip()
+    try:
+        pid = int(pid_s) if pid_s.isdigit() else None
+        if pid and oc.pane_agent(pid):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _api_session(sid):
+    """GET /api/session/<sid> -> session dict or None (server is source of truth for model/busy)."""
+    try:
+        d = oc.api(f"/api/session/{sid}")
+        return (d.get("data") if isinstance(d, dict) else d) or None
+    except Exception:
+        return None
+
+
+def _api_busy(sid):
+    """True when the session is actively running (server active set). None when unverifiable."""
+    try:
+        return sid in oc.running_ids()
+    except Exception:
+        return None
+
+
+def _norm(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _model_map():
+    """Identity map for one model operation: {provider/id -> display name}.
+
+    Built from GET /api/model (authoritative names) with the old derivation as
+    fallback. Identity everywhere (ledger, API, logs) stays keyed by session id +
+    provider/model id; the display name is ONLY the view-layer filter string
+    translated at the single point where text is typed into the /models picker
+    (which matches DISPLAY names, never ids). Never store or compare display names."""
+    try:
+        d = json.loads(sh("opencode", "api", "get", "/api/model", timeout=15))
+        rows = d.get("data") if isinstance(d, dict) else d
+        out = {f"{m.get('providerID')}/{m.get('modelID')}": (m.get("name") or m.get("modelID") or "")
+               for m in (rows or []) if m.get("providerID") and m.get("modelID")}
+        if out:
+            return out
+    except Exception:
+        pass
+    ids = [l.strip() for l in sh("opencode", "models", timeout=15).splitlines() if "/" in l.strip()]
+    if not ids:
+        sys.exit("model list unavailable (`opencode models` empty); is the server up?")
+    out = {}
+    for full in ids:
+        mid = full.split("/", 1)[1]
+        out[full] = " ".join(w[:1].upper() + w[1:] if w[:1].isalpha() else w
+                              for w in re.sub(r"[-_]+", " ", mid).split())
+    return out
+
+
+def _split_variant(want):
+    """'provider/id#variant' -> (target, variant|None). Variants are identity (max/low/...),
+    never part of the id the server stores."""
+    if "#" in want:
+        base, var = want.split("#", 1)
+        return base, var or None
+    return want, None
+
+
+def _resolve_model(want, m):
+    """Map user MODEL (provider/id[#variant], bare id[#variant], or display-name fragment)
+    to (full provider/id, variant|None).
+
+    Matches against the prebuilt id->display map; errors (with provider/id candidates) when
+    zero or ambiguous. Returns identity only."""
+    want, variant = _split_variant(want)
+    if "/" in want:
+        hit = [i for i in m if i.lower() == want.lower()]
+        if hit:
+            return hit[0], variant
+        sys.exit(f"unknown model {want!r}"
+                 + (f" (variant {variant!r} stripped for matching)" if variant else ""))
+    hit = [i for i in m if i.split("/", 1)[1].lower() == want.lower()]
+    if len(hit) == 1:
+        return hit[0], variant
+    if len(hit) > 1:
+        sys.exit(f"ambiguous model {want!r}: {', '.join(hit)}; qualify with provider/ prefix")
+    n = _norm(want)
+    hit = [i for i in m if n and (n in _norm(i.split("/", 1)[1]) or n in _norm(m[i]))] if n else []
+    if len(hit) == 1:
+        return hit[0], variant
+    if hit:
+        sys.exit(f"ambiguous model {want!r}: {', '.join(hit[:8])}; be more specific")
+    sys.exit(f"unknown model {want!r} (no match in the model list)")
+
+
+def _api_get_raw(sid):
+    """GET /api/session/<sid> with the failure mode preserved.
+
+    Returns (status, sess, err): 'ok' | 'missing' (404 SessionNotFound: server has
+    no row — brand-new SID the TUI holds locally but never synced) | 'down'
+    (transport/5xx/empty: server unreachable)."""
+    try:
+        r = subprocess.run(["opencode", "api", "get", f"/api/session/{sid}"],
+                           capture_output=True, text=True, timeout=10)
+    except Exception as e:
+        return ("down", None, str(e)[:160])
+    if r.returncode == 0:
+        try:
+            d = json.loads(r.stdout) if r.stdout.strip() else None
+        except Exception:
+            return ("down", None, "bad json from server")
+        sess = (d.get("data") if isinstance(d, dict) else d) or None
+        return ("ok", sess, "") if sess else ("down", None, "empty session body")
+    err = (r.stderr or r.stdout or f"exit {r.returncode}")[:200]
+    if "404" in err:
+        return ("missing", None, err)
+    return ("down", None, err)
+
+
+def _api_post(path, body):
+    """POST JSON to the server. Returns (status, data, err): 'ok' | 'missing'
+    (404) | 'error' (transport/5xx — retryable with backoff)."""
+    try:
+        r = subprocess.run(["opencode", "api", "post", path, "-d", json.dumps(body)],
+                           capture_output=True, text=True, timeout=10)
+    except Exception as e:
+        return ("error", None, str(e)[:160])
+    if r.returncode == 0:
+        try:
+            d = json.loads(r.stdout) if r.stdout.strip() else {}
+        except Exception:
+            d = {}
+        return ("ok", (d.get("data") if isinstance(d, dict) else d), "")
+    err = (r.stderr or r.stdout or f"exit {r.returncode}")[:200]
+    if "404" in err:
+        return ("missing", None, err)
+    return ("error", None, err)
+
+
+
+
+def _api_deliver(sid, text, cwd=None):
+    """Deliver TEXT to SID via the prompt API and confirm via server truth.
+
+    NO PRE-CREATE (owner, 27 Nov: proven broken — POST /api/session ignores the
+    `directory` field, so API-created rows land in the server's default project
+    as orphans; the TUI then either mints its own session or resumes the orphan
+    into the wrong project). Session identity is created by the TUI alone: the
+    first message goes through the pane (send-keys), the row appears in the
+    right project, and only then does this API path work. 'missing' below is
+    therefore the expected first-contact state, not an error to paper over.
+
+    Returns (where, detail). where is 'api' (accepted + confirmed via GET
+    time.updated advance and/or /active membership), 'api-unconfirmed' (POST
+    accepted but confirm timed out — NEVER fall through to send-keys: the steered
+    message exists server-side and typing it again would double-deliver), or
+    'impossible:<why>' (never accepted: server down, or no row yet — only then
+    may the caller use the tmux last resort, logging why)."""
+    st, sess, err = _api_get_raw(sid)
+    if st == "missing":
+        # Normal TUI bootstrap: the first pane message creates the server row.
+        return ("first-contact", sid)
+    if st == "down" or not sess:
+        return (f"impossible:server unreachable for {sid} ({err})", "")
+    t_send = time.time() * 1000
+    prev_updated = ((sess.get("time") or {}).get("updated")) or 0
+    msg_id, posted, err = None, False, ""
+    for attempt in range(3):  # transport/5xx retry with backoff; 404 is not retryable
+        pst, data, perr = _api_post(f"/api/session/{sid}/prompt", {"text": text})
+        err = perr
+        if pst == "ok":
+            posted, msg_id = True, ((data or {}).get("id") if isinstance(data, dict) else None)
+            break
+        if pst == "missing":
+            return (f"impossible:session {sid} vanished mid-delivery ({perr})", "")
+        time.sleep(1.0 * (2 ** attempt))
+    if not posted:
+        return (f"impossible:prompt POST failed after retries ({err})", "")
+    for _ in range(12):  # ~12s confirm via server truth ONLY (never capture-pane)
+        time.sleep(1.0)
+        cst, s2, _ = _api_get_raw(sid)
+        if cst == "ok" and s2:
+            if (((s2.get("time") or {}).get("updated")) or 0) > max(prev_updated, t_send - 2000):
+                return ("api", f"msg {msg_id} confirmed (time.updated advanced)")
+            try:
+                if sid in oc.running_ids():
+                    return ("api", f"msg {msg_id} confirmed (session running)")
+            except Exception:
+                pass
+    return ("api-unconfirmed",
+            f"msg {msg_id} accepted but unconfirmed after 12s (no send-keys: would double-deliver)")
+
+
+def drive_log(args):
+    """Append '- HH:MM TEXT' to today's Journal daily note under `# Logs` (for quick agent logging)."""
+    text = " ".join(args).strip()
+    if not sys.stdin.isatty():
+        piped = sys.stdin.read().strip()
+        if piped:
+            text = (text + " " + piped).strip() if text else piped
+    if not text:
+        sys.exit("usage: orch log TEXT (or pipe via stdin)")
+    day = dt.date.today()
+    note = NOTES / f"Journal/{day:%Y}/{day:%m}/{day:%Y-%m-%d}.md"
+    stamp = dt.datetime.now().astimezone().strftime("%H:%M")
+    entry = f"- {stamp} {text}"
+    if not note.exists():
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text(f"---\nid: {day.isoformat()}\ntags:\n    - daily\n    - log\n    - daily-notes\ntemplate_version: 1\n---\n\n# Logs\n\n{entry}\n")
     else:
-        p = note_insert([f"- {t:%H:%M} {x}" for t, x in heard], top="# Notes", sub=f"## Heard ({span})")
-        msg = f"voice {span}: {len(heard)} lines heard; no agent available to summarise, raw lines in {p}"
-    bus("voice-digest", msg)
-    commit_notes()
-    print(msg)
-    return 0
+        lines = note.read_text().split("\n")
+        try:
+            i = next(n for n, l in enumerate(lines) if l.strip() == "# Logs")
+            j = next((n for n in range(i + 1, len(lines)) if lines[n].startswith("# ")), len(lines))
+            while j > i + 1 and not lines[j - 1].strip():
+                j -= 1
+            lines.insert(j, entry)
+            note.write_text("\n".join(lines) + ("" if note.read_text().endswith("\n") else "\n"))
+        except StopIteration:
+            with note.open("a") as f:
+                f.write(f"\n# Logs\n\n{entry}\n")
+    print(f"logged to Journal/{day:%Y}/{day:%m}/{day:%Y-%m-%d}.md")
+
+
+def drive_tell(args):
+    """Deliver TEXT by ledger SID via the prompt API first (confirmed via server
+    truth). tmux send-keys is the last resort, used ONLY when the API never
+    accepted the message ('impossible:...', reason bus-logged). An accepted but
+    unconfirmed POST never falls through (would double-deliver)."""
+    if len(args) < 2:
+        sys.exit("usage: orch tell NAME TEXT")
+    r = drive_resolve(args[0])
+    text = " ".join(args[1:])
+    if r["adapter"] == "opencode" and r["sid"]:
+        where, detail = _api_deliver(r["sid"], text, cwd=r.get("cwd"))
+        if where == "api":
+            print(f"{r['name']}: told via api ({detail})")
+            return
+        if where == "api-unconfirmed":
+            bus("orch", f"tell {r['name']}: {detail}")
+            print(f"{r['name']}: {detail}")
+            sys.exit(1)
+        bus("orch", f"tell {r['name']}: prompt API {where}; fallback send-keys")
+    elif r["adapter"] == "opencode":
+        bus("orch", f"tell {r['name']}: no ledger SID; fallback send-keys")
+    subprocess.run(["tmux", "send-keys", "-t", r["pane"], "-l", text])
+    time.sleep(0.4)
+    subprocess.run(["tmux", "send-keys", "-t", r["pane"], "Enter"])
+    print(f"{r['name']}: told via send-keys")
+
+
+def drive_key(args):
+    if len(args) != 2:
+        sys.exit("usage: orch key NAME KEY  (c-c, enter, up, down, escape)")
+    r = drive_resolve(args[0])
+    k = args[1].lower()
+    if k not in KEY_ALLOW:
+        sys.exit(f"{r['name']}: invalid KEY {args[1]!r}; valid: c-c, enter, up, down, escape")
+    # Control keys have no server-API concept; TUI-inherent by nature (allowlist prevents
+    # the literal-"C-c" class of misfire).
+    subprocess.run(["tmux", "send-keys", "-t", r["pane"], KEY_ALLOW[k]])
+    print(f"{r['name']}: key {k}")
+
+
+def _api_interrupt(sid):
+    """Server-side interrupt by SID. Returns True on confirmed stop, False when the op is
+    unavailable (no confirmed endpoint: API_INTERRUPT is None; abort/stop/cancel
+    probed 404 on 27 Nov) so the caller falls through to the documented TUI last resort."""
+    if API_INTERRUPT is None:
+        return False
+    return False
+
+
+def drive_clear(args):
+    if len(args) != 1:
+        sys.exit("usage: orch clear NAME")
+    r = drive_resolve(args[0])
+    pane = r["pane"]
+    if not _agent_present(r):
+        sys.exit(f"{r['name']}: no agent running in pane {pane}; clear only works on live agent panes")
+    if r["sid"] and _api_interrupt(r["sid"]):
+        print(f"{r['name']}: cleared via api")
+        return
+    empty = _claude_box_empty if r["adapter"] == "claude" else _opencode_box_empty
+    if empty(pane):
+        print(f"{r['name']}: already-clear")
+        return
+    # LAST RESORT (no confirmed server interrupt endpoint): real C-c until the input box
+    # reads empty. TUI state is the only signal available for this op.
+    for _ in range(5):
+        subprocess.run(["tmux", "send-keys", "-t", pane, "C-c"])
+        time.sleep(1.0)
+        if empty(pane):
+            print(f"{r['name']}: cleared")
+            return
+    bus("orch", f"clear {r['name']}: FAILED to empty input box after 5x C-c (pane {pane})")
+    print(f"{r['name']}: failed")
+    sys.exit(1)
+
+
+def _api_model_switch(sid, target, variant=None):
+    """Server-side model switch by SID to provider/id TARGET (POST
+    /api/session/<sid>/model {model:{providerID,id[,variant]}}, confirmed via GET
+    matching id AND variant). Returns True on confirmed switch, False when
+    unavailable or the switch was rejected (caller falls through to the
+    documented TUI last resort)."""
+    if API_MODEL_SWITCH is None:
+        return False
+    method, tmpl = API_MODEL_SWITCH
+    provider, mid = target.split("/", 1)
+    body = {"model": {"providerID": provider, "id": mid}}
+    if variant:
+        body["model"]["variant"] = variant
+    st, _, err = _api_post(tmpl.format(sid=sid), body)
+    if st != "ok":
+        bus("orch", f"model {sid}: API switch POST failed ({err}); falling back to picker")
+        return False
+    want, wvar = mid.lower(), (variant or "").lower()
+    for _ in range(10):  # ~10s for the switch to land server-side
+        time.sleep(1.0)
+        sess = _api_session(sid)
+        if not sess:
+            continue
+        got = ((sess.get("model") or {}).get("id") or "").lower()
+        gvar = ((sess.get("model") or {}).get("variant") or "").lower()
+        if got == want and (not wvar or gvar == wvar):
+            return True
+    bus("orch", f"model {sid}: API switch POST accepted but GET never showed {target}"
+                + (f"#{variant}" if variant else ""))
+    return False
+
+
+def drive_model(args):
+    """Switch NAME's model by ledger SID. Server API first (_api_model_switch:
+    POST /model, confirmed via GET); the /models picker below is a DOCUMENTED LAST
+    RESORT for when the API switch fails. Verified via GET /api/session/<sid> —
+    never via status-line scraping, never blind Down+Enter."""
+    if len(args) != 2:
+        sys.exit("usage: orch model NAME MODEL (provider/id, bare id, or display-name fragment)")
+    r = drive_resolve(args[0])
+    if r["adapter"] == "claude":
+        sys.exit(f"{r['name']}: claude model switching is not scriptable; switch by hand in the TUI")
+    pane = r["pane"]
+    if not _agent_present(r):
+        sys.exit(f"{r['name']}: no opencode TUI in pane {pane}; model only works on live opencode panes")
+    if not r["sid"]:
+        sys.exit(f"{r['name']}: no ledger session id; cannot verify via API (pane {pane})")
+    m = _model_map()  # single parse; identity stays provider/id, display is view-layer only
+    target, variant = _resolve_model(args[1], m)  # (full provider/id, variant|None)
+    want_id = target.split("/", 1)[1].lower()
+    sess = _api_session(r["sid"])
+    if sess is None:
+        sys.exit(f"{r['name']}: server has no session {r['sid']} (unreachable?); model not switched")
+    cur_m = sess.get("model") or {}
+    # Compare provider+id, not id alone: both opencode and opencode-go expose
+    # hy4-flash-free (and other shared ids), so id-only made `orch model X
+    # opencode-go/hy4-flash-free` report "already on" while X was on opencode/.
+    cur = (cur_m.get("id") or "").lower()
+    cur_provider = (cur_m.get("providerID") or "").lower()
+    want_provider = target.split("/", 1)[0].lower()
+    cur_var = (cur_m.get("variant") or "").lower()
+    if (cur == want_id and cur_provider == want_provider and
+            (not variant or cur_var == variant.lower())):
+        print(f"{r['name']}: already on {target}" + (f"#{variant}" if variant else ""))
+        return
+    busy = _api_busy(r["sid"])
+    if busy is None:
+        sys.exit(f"{r['name']}: cannot verify idle (server unreachable); model not switched")
+    if busy:
+        sys.exit(f"{r['name']}: busy, clear/finish first; model not switched")
+    if _api_model_switch(r["sid"], target, variant):
+        print(f"{r['name']}: model {target} via api")
+        return
+    # LAST RESORT below (no confirmed server endpoint): the /models picker. The id->display
+    # map exists ONLY here, as the view-layer filter string; identity stays provider/id.
+    # Clear stale input first: leftover draft text jams the picker (tonight's jam lesson).
+    empty = _opencode_box_empty
+    for _ in range(3):
+        if empty(pane):
+            break
+        subprocess.run(["tmux", "send-keys", "-t", pane, "C-c"])
+        time.sleep(1.0)
+    if not empty(pane):
+        sys.exit(f"{r['name']}: input box not empty (clear it first); model not switched")
+    # The picker matches DISPLAY names: filter with the full derived display name (narrows to one),
+    # plain Enter (no Down: never assume cursor position).
+    filt = m[target]  # view-layer translation: display name typed into the picker, never stored
+    subprocess.run(["tmux", "send-keys", "-t", pane, "-l", "/models"])
+    time.sleep(0.4)
+    subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+    time.sleep(3)
+    subprocess.run(["tmux", "send-keys", "-t", pane, "-l", filt])
+    time.sleep(2)
+    subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+    for _ in range(10):  # ~10s for the switch to land server-side
+        time.sleep(1.0)
+        sess = _api_session(r["sid"])
+        if sess and ((sess.get("model") or {}).get("id") or "").lower() == want_id:
+            print(f"{r['name']}: model {target}")
+            return
+    got = ((sess.get("model") or {}).get("id") if sess else None)
+    bus("orch", f"model {r['name']}: FAILED to switch to {target} (server still shows {got}; pane {pane})")
+    print(f"{r['name']}: model {target} unconfirmed (server shows {got})")
+    sys.exit(1)
+
+
+def drive_restart(args):
+    """Respawn NAME's pane on its ledger SID (re-binds the fresh TUI proc to the server
+    session: proven 27 Nov 2026 after serve died — same-SID restart resumes, no work lost).
+    --fresh mints a new SID + updates the ledger (for truly stranded sessions)."""
+    if not args:
+        sys.exit("usage: orch restart NAME [--model M] [--fresh]")
+    name = args[0]
+    model = opt(args, "--model")
+    fresh = "--fresh" in args
+    r = drive_resolve(name)
+    if r["adapter"] != "opencode":
+        sys.exit(f"{name}: restart is opencode-only this pass (claude mirror per docs: "
+                 "respawn `claude --resume <id>`; untested, not implemented)")
+    sid = r["sid"]
+    if fresh or not sid:
+        sid = "ses_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24))
+    cwd = r["cwd"]
+    try:
+        c = db()
+        row = c.execute("SELECT id FROM agents WHERE name=? AND status='running' ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+        if row:
+            c.execute("UPDATE agents SET session_id=?, resume_cmd=?, pane=?, updated_at=? WHERE id=?",
+                      (sid, f"cd {cwd} && opencode --auto -s {sid}", r["pane"], now(), row["id"]))
+            c.commit()
+    except Exception as e:
+        bus("orch", f"restart {name}: ledger update failed ({e})")
+    subprocess.run(["tmux", "respawn-pane", "-k", "-t", r["pane"], f"opencode --auto -s {sid}; exec bash"])
+    for _ in range(10):  # bounded boot wait (~15s)
+        time.sleep(1.5)
+        if "Ask anything" in sh("tmux", "capture-pane", "-p", "-t", r["pane"]):
+            break
+    if model:
+        try:
+            drive_model([name, model])
+        except SystemExit as e:
+            print(f"{name}: restarted {sid}; model switch failed ({e.code})")
+            sys.exit(1)
+        return
+    print(f"{name}: restarted {sid}")
+
+
+def drive_run(args):
+    # orch run NAME --model M -- PROMPT
+    if len(args) < 1 or "--" not in args:
+        sys.exit("usage: orch run NAME --model M -- PROMPT")
+    name = args[0]
+    sep = args.index("--")
+    pre, prompt_words = args[1:sep], args[sep + 1:]
+    if not prompt_words:
+        sys.exit("usage: orch run NAME --model M -- PROMPT")
+    model = opt(pre, "--model")
+    if not model:
+        sys.exit("usage: orch run NAME --model M -- PROMPT")
+    r = drive_resolve(name)
+    if r["adapter"] != "opencode":
+        sys.exit(f"{name}: run is opencode-only this pass (claude mirror per docs: "
+                 "`claude -p --model M [--resume id]`; untested, not implemented)")
+    prompt = " ".join(prompt_words)
+    logdir = pathlib.Path("/tmp/opencode")
+    logdir.mkdir(parents=True, exist_ok=True)
+    log = logdir / f"{name}.log"
+    run_name = f"{name}-run"
+    if run_name in panes():
+        run_name = f"{name}-run-{dt.datetime.now():%H%M%S}"
+    cmd = (f"opencode run --model {shlex.quote(model)} {shlex.quote(prompt)} 2>&1 | tee {shlex.quote(str(log))}; "
+           f"echo '[exit ${{PIPESTATUS[0]}}]'; exec bash")
+    subprocess.run(["tmux", "new-window", "-d", "-n", run_name, "-c", r["cwd"], cmd], check=True)
+    subprocess.run(["tmux", "set-option", "-t", run_name, "remain-on-exit", "on"], capture_output=True)
+    print(f"{run_name}: running, log {log}")
+
+
+def drive_focus(args):
+    """Switch the tmux client to a window — but NEVER an agent pane (owner must not land
+    in an agent's input box; standing rule 27 Nov). Only dedicated non-agent windows
+    (e.g. hmi-flash) or explicit --force with a logged reason."""
+    if not args:
+        sys.exit("usage: orch focus NAME [--force]   (refuses running-agent panes)")
+    name = args[0]
+    c = db()
+    row = c.execute("SELECT 1 FROM agents WHERE name=? AND status='running'", (name,)).fetchone()
+    if row and "--force" not in args:
+        sys.exit(f"{name} is a running agent pane: focus refused (owner must not land in its input box). "
+                  "Use a dedicated window for owner interaction instead (the hmi-flash pattern).")
+    subprocess.run(["tmux", "select-window", "-t", f"{SESSION}:{name}"], check=False)
+    print(f"focus -> {name}" + (" (forced)" if row else ""))
 
 
 def main():
     a = sys.argv[1:]
-    if not a or a[0] in ("-h", "--help", "help"):
+    if not a:
         print(__doc__)
         return
     cmd, rest = a[0], a[1:]
+    fn = {"init": init, "spawn": spawn, "_startcheck": _startcheck, "agents": agents_list, "thread": thread_cmd,
+          "watch": watch_cmd, "watches": watches, "decide": decide, "nudge": nudge_log, "deliver": deliver, "sync": sync,
+          "status": status, "doctor": doctor, "up": up, "_wake": _wake,
+          "done": finish_done, "unfinished": unfinished,
+          "log": drive_log,
+          "tell": drive_tell, "key": drive_key, "clear": drive_clear,
+          "model": drive_model, "restart": drive_restart, "run": drive_run,
+          "focus": drive_focus}.get(cmd)
     if cmd == "agent":
         return agent_set(rest)
-    fn = {"init": init, "spawn": spawn, "agents": agents_list, "thread": thread_cmd, "watch": watch_cmd,
-          "watches": watches, "decide": decide, "deliver": deliver, "sync": sync, "status": status,
-          "doctor": doctor, "up": up, "nudge-threads": nudge_threads, "voice-digest": voice_digest,
-          "system": system_cmd, "note": note_cmd}.get(cmd)
     if not fn:
         sys.exit(__doc__)
     r = fn(rest)
