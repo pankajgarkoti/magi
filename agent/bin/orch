@@ -239,13 +239,23 @@ def _prebrief_model(pane, want_model, name):
     subprocess.run(["tmux", "send-keys", "-t", pane, "-l", filt])
     time.sleep(2)
     subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
+    # Selecting a model opens a SECOND picker, "Select variant". For hy4 the
+    # rows are Default / none / high, so high is two Downs from the top.
+    time.sleep(2)
+    if "Select variant" in sh("tmux", "capture-pane", "-p", "-t", pane):
+        v = (variant or "").lower()
+        for _ in range(2 if v == "high" else 1 if v == "none" else 0):
+            subprocess.run(["tmux", "send-keys", "-t", pane, "Down"])
+            time.sleep(0.3)
+        subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"])
     for _ in range(15):
         time.sleep(1.0)
         scr = sh("tmux", "capture-pane", "-p", "-t", pane)
-        # The picker keeps "Ask anything" rendered behind its search overlay, so
-        # that string alone is not proof the input box is back. Wait for the
-        # overlay to disappear too, or the brief gets typed into the search box.
-        if "Ask anything" in scr and "Search models" not in scr:
+        # Both overlays still render "Ask anything" behind them, so that string
+        # alone is not proof the input box is back. Wait for both to disappear or
+        # the brief gets typed into a picker instead of delivered.
+        if ("Ask anything" in scr and "Search models" not in scr
+                and "Select variant" not in scr):
             bus("orch", f"spawn {name}: model {target} pinned before brief (picker)")
             return target, variant
     bus("orch-spawn", f"ALERT spawn {name}: picker did not return to input box after {filt!r}")
