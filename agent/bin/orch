@@ -279,6 +279,7 @@ def _startcheck(args):
     name, pane, brief = args[0], args[1], args[2]
     sid = args[3] if len(args) > 3 else None
     want_model = args[4] if len(args) > 4 and args[4] else None
+    msg = f"Read {brief} and do it. Report results with: orch-bus emit {name} \"<result>\""
     for _ in range(40):  # ~2 min boot wait: capture-pane stages (waits for the empty
         time.sleep(3)     # input box), never verifies. Acceptance is server truth only.
         scr = sh("tmux", "capture-pane", "-p", "-t", pane)
