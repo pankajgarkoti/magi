@@ -58,10 +58,8 @@ distro test VM, installed from the ISO.
 
 ## Recent orchestrator work, December 2026
 
-- **Ash is the default for bounded work.** `orch spawn` defaults to an ash shell agent for small real tasks. Heavy implementation stays on opencode agents through `--type opencode`.
-- **Plain prompts reach the router.** Orch no longer wraps briefs in `ash-call-agent`. It types the real prompt, so a router mistake stays visible in the transcript instead of being hidden behind a shell command.
-- **Router rebuilt from honest data.** The packaged router was measured on a session-disjoint eval, then retrained on a published blind split. The compiled `ash-route` gives zero false negatives and zero false positives on the honest blind set of 4875 lines. One SQuAD trivia line and three documentation prose lines remain outside the honest set.
-- **No background jobs in ash.** A command runs in the foreground until it finishes. There are no shell ids, output files or promised completion notifications, because the shell has no notification channel.
+- **Ash is a separate shell agent, not packaged with mAGI.** mAGI does not ship or default to ash. `orch spawn` starts whichever agent you chose in PILOT SETUP. The orchestrator stays agent neutral: opencode, Claude Code, Codex, Gemini CLI and custom commands all work through the same tmux layer.
+- **Plain prompts reach the agent.** Orch types the real brief instead of wrapping it in a shell command, so a mistake stays visible in the transcript.
 - **Bounded output.** The system prompt caps reply length, forbids internal reasoning in replies, requires a final answer after tool calls, and allows `done` only after the result is verified.
 - **Standing bus window.** `bus` is part of `orch up` and the saved tmux layout, running `orch-bus live` like `magi-status`.
 - **Date-stamped open threads.** New threads are dated, not timed, because carry-over threads outlive the daily note they were raised in. The ledger and scanner accept both old time stamps and new dates.
