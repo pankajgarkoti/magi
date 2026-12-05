@@ -166,6 +166,15 @@ loses nothing. Use it as you go:
 - `~/notes/orchestrator/system/` holds the scripts and user units that run all of this; they are
   symlinked into `~/.local/bin` and `~/.config/systemd/user`. Edits there are the user's to make.
 
+`orch` is role-gated. The caller is identified from kernel facts (tty, tmux pane, pane process
+start ticks, cwd and session id), never from a brief, environment text or `--from`. Ledger role is
+the policy: `orchestrator` and `owner` may run everything; `operator` may decide, deliver, nudge and
+change watches; `system` is for the timer commands; plain `agent` may finish only its own name and
+run read/report commands. Grant a role with `orch role NAME ROLE` (orchestrator/owner only, no self
+elevation). Denials are audited on the bus as `orch-acl DENY ...` and exit 2. Bindings refresh only
+on `spawn`, `up`, `orch _acl-refresh` and tmux-restore, so a killed or recreated pane fails closed
+until it is deliberately rebound.
+
 ## Agent browser and browser-bus
 
 The tmux window `chrome` runs `chrome-debug`: Chromium with its own profile

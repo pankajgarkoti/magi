@@ -80,11 +80,15 @@ REAP_LOG = STATE_HOME / "tmux-reap/closed.log"
 SESSION = "magi"
 PORT = int(os.environ.get("MAGI_BROWSER_PORT", 9222))
 HERE = pathlib.Path(os.path.realpath(__file__)).parent
+sys.path.insert(0, str(HERE.parent / "lib"))
+import orch_acl
+from orch_acl import ROLES, resolve_identity, authorize, collect_facts, pane_facts, acl_target, audit_line, is_elevated
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agents(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, pane TEXT, cwd TEXT, brief_path TEXT, task TEXT, agent TEXT,
   status TEXT NOT NULL DEFAULT 'running', result TEXT, resume_cmd TEXT,
+  role TEXT NOT NULL DEFAULT 'agent', session_id TEXT,
   started_at TEXT NOT NULL, ended_at TEXT, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS agents_status ON agents(status, started_at);
 CREATE TABLE IF NOT EXISTS threads(
@@ -142,6 +146,11 @@ def db():
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA busy_timeout=10000")
     c.executescript(SCHEMA)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(agents)")]
+    if "role" not in cols:  # idempotent IAM migration of an older ledger
+        c.execute("ALTER TABLE agents ADD COLUMN role TEXT NOT NULL DEFAULT 'agent'")
+    if "session_id" not in cols:
+        c.execute("ALTER TABLE agents ADD COLUMN session_id TEXT")
     if "note_day" not in [r[1] for r in c.execute("PRAGMA table_info(threads)")]:
         c.execute("ALTER TABLE threads ADD COLUMN note_day TEXT")
     return c
@@ -164,10 +173,93 @@ def bus(source, text):
     subprocess.run([tool("orch-bus"), "emit", source, text], capture_output=True, timeout=10)
 
 
+# ---------------------------------------------------------------- IAM (kernel-bound identity)
+def acl_session():
+    """Throwaway tmux sessions can override this; it selects panes to inspect, never identity text."""
+    return os.environ.get("ORCH_TMUX_SESSION", SESSION)
+
+
+def acl_facts():
+    return collect_facts(session=acl_session())
+
+
+def acl_agents(c=None):
+    return [dict(r) for r in (c or db()).execute("SELECT id,name,pane,cwd,role,status,session_id FROM agents")]
+
+
+def acl_bindings(c=None):
+    out = {}
+    for r in (c or db()).execute("SELECT k,v FROM meta WHERE k LIKE 'acl.bind.%'"):
+        try:
+            out[r["k"][len("acl.bind."):]] = json.loads(r["v"])
+        except (ValueError, TypeError):
+            pass
+    return out
+
+
+def acl_audit(allowed, identity, cmd, args):
+    bus("orch-acl", audit_line(allowed, identity, cmd, acl_target(cmd, args)))
+
+
+def refresh_bindings(_=None, quiet=True):
+    """Trusted rebinding of every running ledger agent to a live pane.
+
+    Called only from init (first run), spawn, up, tmux-restore and the
+    orchestrator-only `_acl-refresh` command, never from a periodic path.
+    """
+    c = db()
+    rows = c.execute("SELECT id,name,pane,cwd,role,session_id FROM agents WHERE status='running'").fetchall()
+    by_pane = {str(r["pane"]): r for r in rows if r["pane"]}
+    n = 0
+    for p in orch_acl.tmux_panes(acl_session()):
+        r = by_pane.get(p["pane_id"])
+        if not r or r["role"] not in ROLES:
+            continue
+        f = pane_facts(p["pane_id"], p["pane_pid"], p["pane_tty"], p["pane_cwd"])
+        if f["pane_tty_rdev"] is None or f["pane_pid_start"] is None:
+            continue
+        binding = {"name": r["name"], "pane_id": p["pane_id"], "tty_nr": f["pane_tty_rdev"],
+                   "pane_tty_rdev": f["pane_tty_rdev"], "pane_pid_start": f["pane_pid_start"],
+                   "proc_session": f["pane_session"], "cwd": f["pane_cwd"], "sid": f["sid"],
+                   "role": r["role"]}
+        c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (f"acl.bind.{r['name']}", json.dumps(binding)))
+        if r["session_id"] != f["sid"]:
+            c.execute("UPDATE agents SET session_id=? WHERE id=?", (f["sid"], r["id"]))
+        n += 1
+    # tty-less trusted service identity for orch-doctor.timer and the voice/thread timers.
+    mgr = systemd_manager()
+    if mgr and c.execute("SELECT 1 FROM agents WHERE name='system' AND role='system'").fetchone():
+        st = orch_acl.proc_stat(mgr)
+        if st and st["start"] is not None:
+            b = {"kind": "service", "name": "system", "role": "system", "cwd": str(HOME),
+                 "parent_pid": mgr, "parent_start_ticks": st["start"],
+                 "cmdline_regex": r"(?:^|\s)(?:/usr/bin/env\s+)?(?:\S*/)?orch\s+(?:doctor\s+--quiet|nudge-threads|voice-digest|thread\s+add)(?:\s+.*)?$"}
+            c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('acl.bind.system',?)", (json.dumps(b),))
+            n += 1
+    c.commit()
+    if not quiet:
+        print(f"acl: refreshed {n} binding(s) in session {acl_session()}")
+    return 0
+
+
+def systemd_manager():
+    """PID of this user's systemd manager, read from /proc (no systemctl dependency)."""
+    for p in pathlib.Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            argv = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        if re.search(r"(?:^|\s)(?:\S*/)?systemd\s+--user(?:\s|$)", argv):
+            return int(p.name)
+    return None
+
+
 def panes():
     """window name -> (pane id, window index) for session magi."""
     out = {}
-    for line in sh("tmux", "list-panes", "-s", "-t", f"={SESSION}", "-F", "#{window_name}\t#{window_index}\t#{pane_id}").splitlines():
+    for line in sh("tmux", "list-panes", "-s", "-t", f"={acl_session()}", "-F", "#{window_name}\t#{window_index}\t#{pane_id}").splitlines():
         w, i, p = line.split("\t")
         out.setdefault(w, (p, int(i)))
     return out
@@ -210,10 +302,17 @@ def spawn(args):
     if r.returncode:
         return r.returncode
     c = db()
-    c.execute("INSERT INTO agents(name,pane,cwd,brief_path,task,agent,started_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-              (name, panes().get(name, (None,))[0], cwd, str(dest),
-               opt(args, "--task") or (text.strip().splitlines() or [""])[0][:200], opt(args, "--agent"), now(), now()))
+    pane = panes().get(name, (None,))[0]
+    sid = None
+    for p in orch_acl.tmux_panes(acl_session()):
+        if p["pane_id"] == pane:
+            sid = pane_facts(p["pane_id"], p["pane_pid"], p["pane_tty"], p["pane_cwd"])["sid"]
+            break
+    c.execute("INSERT INTO agents(name,pane,cwd,brief_path,task,agent,session_id,started_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+              (name, pane, cwd, str(dest),
+               opt(args, "--task") or (text.strip().splitlines() or [""])[0][:200], opt(args, "--agent"), sid, now(), now()))
     c.commit()
+    refresh_bindings()  # trusted: a new pane is bound at spawn time only
     print(f"ledger: {name} recorded, brief {dest}")
     return 0
 
@@ -236,6 +335,27 @@ def agents_list(args):
     q = "SELECT * FROM agents" + ("" if "--all" in args else " WHERE status='running'") + " ORDER BY id DESC LIMIT 50"
     for r in db().execute(q):
         print(f"{r['started_at'][:16]}  {r['status']:8} {r['name']:18} {r['pane'] or '':5} {(r['task'] or '')[:90]}")
+
+
+def role_cmd(args):
+    """orchestrator-only grant: orch role NAME ROLE; the gate rejects self elevation."""
+    p = positional(args, flags=())
+    if len(p) < 2:
+        sys.exit("usage: orch role NAME ROLE")
+    name, role = p[0], p[1]
+    if role not in ROLES:
+        sys.exit(f"unknown role {role}; expected one of {', '.join(sorted(ROLES))}")
+    c = db()
+    row = c.execute("SELECT id FROM agents WHERE name=? AND status='running' ORDER BY id DESC LIMIT 1", (name,)).fetchone()
+    if row:
+        c.execute("UPDATE agents SET role=?, updated_at=? WHERE id=?", (role, now(), row["id"]))
+    else:
+        c.execute("INSERT INTO agents(name,role,status,started_at,updated_at) VALUES(?,?,'running',?,?)",
+                  (name, role, now(), now()))
+    c.commit()
+    refresh_bindings()
+    print(f"role: {name} -> {role}")
+    return 0
 
 
 # ---------------------------------------------------------------- daily notes
@@ -616,6 +736,7 @@ def backup():
 def up(_):
     subprocess.run([tool("magi-agent"), "start"], capture_output=True, timeout=120)
     rc = doctor(["--quiet"])
+    refresh_bindings()  # trusted: pane processes changed when the session came up
     msg = f"orch up: windows {', '.join(panes()) or 'none'}; doctor {'OK' if rc == 0 else 'found problems'}"
     bus("orch", msg)
     print(msg)
@@ -776,7 +897,26 @@ def init(args):
             user = os.environ.get("USER") or "magi"
             git("config", "user.name", user)
             git("config", "user.email", f"{user}@localhost")
-    db().commit()
+    c = db()
+    if not c.execute("SELECT 1 FROM meta WHERE k='acl.bootstrap'").fetchone():
+        facts = acl_facts()
+        pane = facts.get("pane_id")
+        if pane:  # trust-on-first-use: first init from a real pane seeds the binding
+            for nm, rl in (("orchestrator", "orchestrator"), ("owner", "owner"), ("system", "system")):
+                if not c.execute("SELECT 1 FROM agents WHERE name=?", (nm,)).fetchone():
+                    c.execute("INSERT INTO agents(name,role,status,pane,cwd,session_id,started_at,updated_at) "
+                              "VALUES(?,?,?,?,?,?,?,?)",
+                              (nm, rl, "running" if nm == "orchestrator" else "idle",
+                               pane if nm == "orchestrator" else None,
+                               str(HOME) if nm == "system" else (facts.get("pane_cwd") or str(NOTES)),
+                               facts.get("sid"), now(), now()))
+            c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('acl.bootstrap',?)",
+                      (json.dumps({"name": "orchestrator", "role": "orchestrator", "at": now(),
+                                   "pane_id": pane, "sid": facts.get("sid"), "cwd": str(NOTES)}),))
+            c.commit()
+            refresh_bindings()
+    else:
+        c.commit()
     note_lines()
     # 0.2.0 kept open threads in ~/.local/share/magi/threads.md: carry the unticked ones over
     if OLD_THREADS.exists():
@@ -860,8 +1000,26 @@ def main():
         print(__doc__)
         return
     cmd, rest = a[0], a[1:]
+    c = db()
+    bootstrap = cmd == "init" and not c.execute("SELECT 1 FROM meta WHERE k='acl.bootstrap'").fetchone()
+    identity = None
+    if not bootstrap:
+        # One gate, before dispatch. Identity comes from kernel facts only, never from
+        # env, --from or a brief. Audit every elevated allow and every denial.
+        identity = resolve_identity(acl_facts(), acl_agents(c), acl_bindings(c))
+        ok, reason = authorize(identity, cmd, rest)
+        if not ok:
+            acl_audit(False, identity, cmd, rest)
+            sys.stderr.write(f"orch-acl: DENY {reason}\n")
+            sys.exit(2)
+        if is_elevated(cmd, rest):
+            acl_audit(True, identity, cmd, rest)
     if cmd == "agent":
         return agent_set(rest)
+    if cmd == "role":
+        return role_cmd(rest)
+    if cmd == "_acl-refresh":
+        return refresh_bindings(rest, quiet=False)
     fn = {"init": init, "spawn": spawn, "agents": agents_list, "thread": thread_cmd, "watch": watch_cmd,
           "watches": watches, "decide": decide, "deliver": deliver, "sync": sync, "status": status,
           "doctor": doctor, "up": up, "nudge-threads": nudge_threads, "voice-digest": voice_digest,
