@@ -57,6 +57,9 @@ magi-agent spawn fix-login ~/code/app /path/to/brief.txt
 - `spawn` opens window `fix-login` in session `magi`, starts the user's configured agent for
   sub-agents in that folder, and tells it to read the brief. `--agent claude|opencode|codex|custom`
   picks another one for this window.
+- Name spawned agents with hyphens and a project prefix, for example `magi-iam-fix` or
+  `ash-compaction-core`. Never use an unhyphenated name, and never use the `ash` prefix for work
+  that belongs to another project.
 - Write the brief to a file and pass it in, rather than typing a long prompt into the pane.
 - A new folder can show a "trust this folder?" prompt (Claude Code and Codex both have one). For folders the user owns and has sent you to, answer it yourself. Tool-permission prompts for risky actions (production writes, sending messages, deleting data) are different: those go to the user.
 - **Check every new agent about 10 seconds after launch** with `tmux capture-pane`. An agent sitting on a trust or permission prompt does nothing, silently, for as long as nobody looks.

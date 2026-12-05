@@ -301,7 +301,7 @@ def opt(args, flag, default=None):
     return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else default
 
 
-def positional(args, flags=("--task", "--agent", "--result", "--cmd", "--until", "--context", "--url", "--source")):
+def positional(args, flags=("--task", "--agent", "--type", "--result", "--cmd", "--until", "--context", "--url", "--source")):
     out, skip = [], False
     for a in args:
         if skip:
@@ -314,11 +314,24 @@ def positional(args, flags=("--task", "--agent", "--result", "--cmd", "--until",
 
 
 # ---------------------------------------------------------------- agents
+def spawn_type(args):
+    """Worker type for orch spawn: explicit --type, env fallback, opencode default.
+
+    MAGI workers are opencode by default. ORCH_DEFAULT_TYPE lets a site keep a
+    different default without changing a brief, and --type wins for one spawn.
+    """
+    atype = opt(args, "--type", os.environ.get("ORCH_DEFAULT_TYPE", "opencode"))
+    if atype not in ("opencode", "ash"):
+        sys.exit(f"unknown --type {atype!r}; expected opencode or ash")
+    return atype
+
+
 def spawn(args):
     pos = positional(args)
     if len(pos) < 3:
         sys.exit("usage: orch spawn NAME DIR BRIEF [--task T] [--agent A]")
     name, cwd, brief = pos[0], os.path.abspath(os.path.expanduser(pos[1])), pos[2]
+    atype = spawn_type(args)
     day = dt.date.today().isoformat()
     (BRIEFS / day).mkdir(parents=True, exist_ok=True)
     dest = BRIEFS / day / f"{name}.md"
@@ -326,9 +339,10 @@ def spawn(args):
     dest.write_text(text)
     if name in panes():
         sys.exit(f"window {name} already exists in session {SESSION}")
-    cmd = [tool("magi-agent"), "spawn", name, cwd, str(dest)]
-    if opt(args, "--agent"):
-        cmd += ["--agent", opt(args, "--agent")]
+    agent = opt(args, "--agent") or atype
+    if agent == "ash":  # MAGI has no ash adapter; opencode is its worker harness
+        sys.exit("--type ash has no MAGI adapter; use --type opencode")
+    cmd = [tool("magi-agent"), "spawn", name, cwd, str(dest), "--agent", agent]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     print(r.stdout.strip() or r.stderr.strip())
     if r.returncode:
@@ -342,7 +356,7 @@ def spawn(args):
             break
     c.execute("INSERT INTO agents(name,pane,cwd,brief_path,task,agent,session_id,started_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
               (name, pane, cwd, str(dest),
-               opt(args, "--task") or (text.strip().splitlines() or [""])[0][:200], opt(args, "--agent"), sid, now(), now()))
+               opt(args, "--task") or (text.strip().splitlines() or [""])[0][:200], agent, sid, now(), now()))
     c.commit()
     refresh_bindings()  # trusted: a new pane is bound at spawn time only
     print(f"ledger: {name} recorded, brief {dest}")
