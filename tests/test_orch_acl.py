@@ -183,6 +183,10 @@ class Authorize(unittest.TestCase):
         self._check("system", "spawn", ["x"], False)
         self._check("system", "status", [], True)
 
+    def test_system_may_read_threads(self):
+        self.assertIn("system", acl.COMMAND_ROLES["thread"])
+        self._check("system", "thread", ["scan"], True)
+
     def test_unknown_role_authorize_denies(self):
         self.assertEqual(acl.authorize({"name": "ashA", "role": "wizard"}, "status", []),
                          (False, "unresolved caller or unknown role"))
@@ -242,9 +246,22 @@ class HarnessResolve(unittest.TestCase):
         b = {"orchestrator-harness": harness_binding(server=[])}
         self.assertIsNone(acl.resolve_identity(harness_facts(), [], b))
 
-    def test_harness_copied_sid_from_other_cwd_denies(self):
-        # same SID copied onto a different harness cwd: the cwd recheck denies
-        self.assertIsNone(acl.resolve_identity(harness_facts(cwd="/evil"), [], self.BIND))
+    def test_orchestrator_harness_resolves_from_other_cwd(self):
+        # Bound to the live opencode server tuple, not the cwd it was seeded in.
+        f = harness_facts(cwd="/some/other/dir", sid="ses_other")
+        ident = acl.resolve_identity(f, [], self.BIND)
+        self.assertIsNotNone(ident)
+        self.assertEqual((ident["name"], ident["role"], ident["source"]),
+                         ("orchestrator-harness", "orchestrator", "harness"))
+
+    def test_other_harness_still_requires_cwd(self):
+        b = {"other-harness": harness_binding(name="other-harness", role="system")}
+        self.assertIsNone(acl.resolve_identity(harness_facts(cwd="/evil"), [], b))
+        self.assertIsNotNone(acl.resolve_identity(harness_facts(), [], b))
+
+    def test_orchestrator_stale_server_denies_from_other_cwd(self):
+        b = {"orchestrator-harness": harness_binding(server=[{"pid": 100, "start_ticks": 99}])}
+        self.assertIsNone(acl.resolve_identity(harness_facts(cwd="/some/other/dir"), [], b))
 
     def test_harness_forged_env_and_from_ignored(self):
         forged = harness_facts(env={"ORCH_ACTOR": "orchestrator", "TMUX_PANE": "%9"},
@@ -278,6 +295,33 @@ class PaneFallback(unittest.TestCase):
     def test_ambiguous_pane_fallback_denies(self):
         b = {"ashA": binding(kind="pane"), "ashB": binding(name="ashB", kind="pane")}
         self.assertIsNone(acl.resolve_identity(facts(), [], b))
+
+
+class StaleRead(unittest.TestCase):
+    BIND = {"ashA": binding(kind="pane", name="ashA", pane_id="%9", cwd="/home/u/proj",
+                            sid="ses_A", role="agent")}
+
+    def test_stale_pane_binding_keeps_agent_read_identity(self):
+        f = facts(pane_id="%9", pane_pid_start=999)  # stale ticks, same pane
+        self.assertIsNone(acl.resolve_identity(f, [agent()], self.BIND))
+        ident = acl.stale_read_identity(f, self.BIND)
+        self.assertIsNotNone(ident)
+        self.assertEqual((ident["name"], ident["role"], ident["source"]),
+                         ("ashA", "agent", "stale-binding"))
+        for cmd in acl.STALE_READ_COMMANDS:
+            argv = ["ashB", "hello", "--from", "ashA"] if cmd == "tell" else []
+            self.assertTrue(acl.authorize(ident, cmd, argv)[0], cmd)
+        self.assertFalse(acl.authorize(ident, "spawn", ["x"])[0])
+
+    def test_wrong_pane_or_ambiguous_binding_denies(self):
+        self.assertIsNone(acl.stale_read_identity(facts(pane_id="%11"), self.BIND))
+        b = {"ashA": binding(kind="pane"), "ashB": binding(name="ashB", kind="pane")}
+        self.assertIsNone(acl.stale_read_identity(facts(), b))
+
+    def test_forged_env_and_from_are_ignored(self):
+        f = facts(pane_id="%9", env={"ORCH_ACTOR": "orchestrator"}, from_arg="owner")
+        self.assertEqual(acl.stale_read_identity(f, self.BIND),
+                         acl.stale_read_identity(facts(pane_id="%9"), self.BIND))
 
 
 class TrustedHooks(unittest.TestCase):

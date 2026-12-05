@@ -1059,7 +1059,9 @@ def main():
     identity = None
     if not bootstrap:
         # One gate, before dispatch. Identity comes from kernel facts only, never from
-        # env, --from or a brief. Allows are silent; denials are audited and deduped.
+        # env, --from or a brief. The orchestrator harness is bound to its live
+        # opencode server tuple, so a cwd change does not deny it. Allows are silent;
+        # denials are audited and deduped.
         facts = acl_facts()
         bindings = acl_bindings(c)
         identity = resolve_identity(facts, acl_agents(c), bindings)
@@ -1070,6 +1072,11 @@ def main():
             # different kernel binding than the launching shell. Admit by trusted
             # role so brief delivery is never blocked by a stale binding.
             identity = identity or {"name": "orchestrator", "role": hook_role}
+        if identity is None and cmd in orch_acl.STALE_READ_COMMANDS:
+            # A stale pane binding still allows read/report work. The name comes
+            # from a trusted binding matched against kernel facts, never from
+            # env, --from or a brief; elevated commands never take this path.
+            identity = orch_acl.stale_read_identity(facts, bindings)
         ok, reason = authorize(identity, cmd, rest)
         if not ok:
             acl_audit(False, identity, cmd, rest)

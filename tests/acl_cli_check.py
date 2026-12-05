@@ -94,8 +94,9 @@ def agent_row(c, name, pane, role, sid, cwd):
 
 
 def main():
-    for label in ("orchestrator", "agent", "operator", "copied-sid", "forged-env", "silent-allow",
-                  "hook-trusted", "hook-agent"):
+    for label in ("orchestrator", "orch-other-cwd", "orch-stale-server", "agent", "operator",
+                  "copied-sid", "forged-env", "silent-allow", "stale-agent-read",
+                  "stale-agent-elevated", "system-thread", "hook-trusted", "hook-agent"):
         with tempfile.TemporaryDirectory(prefix="magi-orch-acl-") as td:
             tmp = pathlib.Path(td)
             notes = tmp / "notes"
@@ -108,6 +109,25 @@ def main():
                          {"kind": "harness", "name": "orchestrator-harness", "role": "orchestrator",
                           "cwd": cwd, "sid": "ses_orch", "server": [{"pid": 100, "start_ticks": 5}]})
                 argv, expect = ["status"], 0
+            elif label == "orch-other-cwd":
+                # Same live opencode server tuple, different working directory and
+                # session id: the orchestrator harness must still resolve.
+                elsewhere = str(tmp / "elsewhere")
+                f = harness_facts(elsewhere, "ses_elsewhere")
+                def setup(c):
+                    bind(c, "orchestrator-harness",
+                         {"kind": "harness", "name": "orchestrator-harness", "role": "orchestrator",
+                          "cwd": cwd, "sid": "ses_orch", "server": [{"pid": 100, "start_ticks": 5}]})
+                argv, expect = ["status"], 0
+            elif label == "orch-stale-server":
+                # Changed cwd plus a stale server tuple: binding must deny.
+                f = harness_facts(str(tmp / "elsewhere"), "ses_elsewhere")
+                f["ancestors"][0]["start_ticks"] = 99
+                def setup(c):
+                    bind(c, "orchestrator-harness",
+                         {"kind": "harness", "name": "orchestrator-harness", "role": "orchestrator",
+                          "cwd": cwd, "sid": "ses_orch", "server": [{"pid": 100, "start_ticks": 5}]})
+                argv, expect = ["status"], 2
             elif label == "agent":
                 f = pane_facts(cwd, "%9", "ses_A")
                 def setup(c):
@@ -143,6 +163,24 @@ def main():
                                      "proc_session": 7, "cwd": cwd, "sid": "ses_A", "role": "agent"})
                     agent_row(c, "ashA", "%9", "agent", "ses_A", cwd)
                 argv, expect = ["spawn", "x", str(tmp / "code"), "brief.md"], 2
+            elif label in ("stale-agent-read", "stale-agent-elevated"):
+                # Pane start ticks no longer match the trusted binding. Reads stay
+                # available with the binding's name; elevated work still denies.
+                f = pane_facts(cwd, "%9", "ses_A")
+                f["pane_pid_start"] = 999
+                def setup(c):
+                    bind(c, "ashA", {"kind": "pane", "name": "ashA", "pane_id": "%9",
+                                     "tty_nr": 34816, "pane_tty_rdev": 34816, "pane_pid_start": 800,
+                                     "proc_session": 7, "cwd": cwd, "sid": "ses_A", "role": "agent"})
+                argv = ["agents"] if label == "stale-agent-read" else ["spawn", "x", str(tmp / "code"), "brief.md"]
+                expect = 0 if label == "stale-agent-read" else 2
+            elif label == "system-thread":
+                f = harness_facts(cwd, "ses_H")
+                def setup(c):
+                    bind(c, "system-harness",
+                         {"kind": "harness", "name": "system-harness", "role": "system",
+                          "cwd": cwd, "sid": "ses_H", "server": [{"pid": 100, "start_ticks": 5}]})
+                argv, expect = ["thread", "count"], 0
             elif label == "hook-trusted":
                 # Detached start-check: stale kernel server, but a trusted harness
                 # binding still claims the role. It must not be denied.
@@ -170,9 +208,21 @@ def main():
 
             code, out, err, bus_calls = run(tmp, label, argv, f, setup,
                                             stub_hook=label in ("hook-trusted", "hook-agent"))
-            if label in ("orchestrator", "agent", "operator"):
+            if label in ("orchestrator", "orch-other-cwd", "agent", "operator"):
                 record(f"read status as {label}", code == expect and "ORCH STATUS" in out and not err,
                        f"rc={code}, status={'ORCH STATUS' in out}, stderr={err.strip()!r}")
+            elif label == "orch-stale-server":
+                record("orchestrator stale server denies", code == expect and "DENY" in err,
+                       f"rc={code}, stderr={err.strip()!r}")
+            elif label == "stale-agent-read":
+                record("stale agent read allowed", code == expect and "DENY" not in err,
+                       f"rc={code}, stderr={err.strip()!r}")
+            elif label == "stale-agent-elevated":
+                record("stale agent elevated denies", code == expect and "DENY" in err,
+                       f"rc={code}, stderr={err.strip()!r}")
+            elif label == "system-thread":
+                record("system may read threads", code == expect and "DENY" not in err,
+                       f"rc={code}, out={out.strip()!r}, stderr={err.strip()!r}")
             elif label == "copied-sid":
                 record("copied SID denies", code == expect and "DENY" in err,
                        f"rc={code}, stderr={err.strip()!r}")

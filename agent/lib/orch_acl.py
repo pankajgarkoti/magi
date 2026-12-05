@@ -19,8 +19,12 @@ HOME = pathlib.Path.home()
 ROLES = frozenset(("orchestrator", "owner", "system", "operator", "agent"))
 FULL = frozenset(("orchestrator", "owner"))
 ALL = frozenset(ROLES)
+OBSERVE = FULL | {"operator", "agent"}
 OPERATOR = FULL | {"operator"}
 SYSTEM = FULL | {"system"}
+# A worker whose pane binding has gone stale still needs its read and report
+# commands. The identity name comes only from a trusted binding, never caller text.
+STALE_READ_COMMANDS = frozenset(("agents", "unfinished", "status", "watches", "thread", "log", "tell"))
 # Detached hooks launched by trusted spawn/up paths (e.g. the start-check that
 # delivers a brief). They are admitted by trusted role when their own kernel
 # binding differs from the launching shell, without a DENY blocking delivery.
@@ -31,7 +35,7 @@ TRUSTED_HOOK_ROLES = SYSTEM  # orchestrator, owner and system
 # and therefore denied (fail closed). Subcommand-specific rules live in authorize().
 COMMAND_ROLES = {
     # read and report commands: every valid role
-    "agent": ALL, "agents": ALL, "thread": ALL, "watches": ALL, "status": ALL,
+    "agent": ALL, "agents": ALL, "thread": OBSERVE | {"system"}, "watches": ALL, "status": ALL,
     "note": ALL, "unfinished": ALL, "log": ALL, "tell": ALL, "orch-bus emit": ALL,
     "help": ALL, "-h": ALL, "--help": ALL,
     # owner decisions and reporting
@@ -288,28 +292,40 @@ def _resolve_harness(facts, agents, bindings):
     if not cwd:
         return None
     have = {(a.get("pid"), a.get("start_ticks")) for a in (facts.get("ancestors") or [])}
-    selected = []
-    for key in ("sid", "cwd"):  # session id first, then the cwd fallback
-        for name, b in (bindings or {}).items():
-            if not isinstance(b, dict) or b.get("kind") != "harness" or b.get("role") not in ROLES:
-                continue
-            if key == "sid":
-                if not sid or (b.get("sid") or None) != sid:
+    # The orchestrator harness is bound to the live opencode server process tuple,
+    # not to a working directory. It resolves from any cwd, while a stale server
+    # tuple still denies. Every other harness keeps its sid/cwd binding.
+    server_bound = []
+    for name, b in (bindings or {}).items():
+        if (name != "orchestrator-harness" or not isinstance(b, dict)
+                or b.get("kind") != "harness" or b.get("role") not in ROLES):
+            continue
+        want = {(s.get("pid"), s.get("start_ticks")) for s in (b.get("server") or [])}
+        if want and want <= have:
+            server_bound.append((name, b))
+    selected = server_bound if len(server_bound) == 1 else []
+    if not selected:
+        for key in ("sid", "cwd"):  # session id first, then the cwd fallback
+            for name, b in (bindings or {}).items():
+                if not isinstance(b, dict) or b.get("kind") != "harness" or b.get("role") not in ROLES:
                     continue
-            elif _norm_cwd(b.get("cwd")) != cwd:
-                continue
-            selected.append((name, b))
-        if selected:
-            break
+                if key == "sid":
+                    if not sid or (b.get("sid") or None) != sid:
+                        continue
+                elif _norm_cwd(b.get("cwd")) != cwd:
+                    continue
+                selected.append((name, b))
+            if selected:
+                break
     if len(selected) != 1:  # no binding, or an ambiguous one: fail closed
         return None
     name, b = selected[0]
     want = {(a.get("pid"), a.get("start_ticks")) for a in (b.get("server") or [])}
     if not want or not want <= have:  # unbound or stale harness denies
         return None
-    if _norm_cwd(b.get("cwd")) != cwd:
+    if name != "orchestrator-harness" and _norm_cwd(b.get("cwd")) != cwd:
         return None
-    if b.get("sid") and sid and str(b["sid"]) != str(sid):
+    if name != "orchestrator-harness" and b.get("sid") and sid and str(b["sid"]) != str(sid):
         return None
     row = next((a for a in (agents or []) if str(a.get("name")) == name), None)
     if row is not None:  # the ledger role column stays authoritative when a row exists
@@ -323,6 +339,38 @@ def _resolve_harness(facts, agents, bindings):
             return None
     return {"name": name, "role": b["role"], "pane": None, "cwd": cwd, "sid": sid,
             "source": "harness"}
+
+
+def stale_read_identity(facts, bindings):
+    """Trusted binding identity for read/report commands when strict checks fail.
+
+    A worker whose pane binding has gone stale still needs agents, unfinished,
+    status, watches, thread, log and tell. The name and role come only from a
+    trusted binding whose pane id (or cwd for a tty-less caller) matches kernel
+    facts. env and --from never contribute, and this never grants elevated work.
+    """
+    if not facts or facts.get("kind") == "service":
+        return None
+    pane = facts.get("pane_id")
+    cwd = _norm_cwd(facts.get("cwd"))
+    sid = facts.get("sid") or None
+    matches = []
+    for name, b in (bindings or {}).items():
+        if (not isinstance(b, dict) or b.get("role") != "agent"
+                or b.get("kind") not in (None, "pane", "harness")):
+            continue
+        if b.get("sid") and sid and str(b["sid"]) != str(sid):
+            continue  # a copied SID never borrows another binding
+        if pane and str(b.get("pane_id") or b.get("pane") or "") == str(pane):
+            matches.append((name, b))
+        elif not pane and ((cwd and _norm_cwd(b.get("cwd")) == cwd)
+                           or (sid and str(b.get("sid") or "") == str(sid))):
+            matches.append((name, b))
+    if len(matches) != 1:  # no trusted binding, or an ambiguous one: fail closed
+        return None
+    name, b = matches[0]
+    return {"name": name, "role": "agent", "pane": str(pane) if pane else None,
+            "cwd": cwd, "sid": sid, "source": "stale-binding"}
 
 
 def hook_role(facts, bindings):
