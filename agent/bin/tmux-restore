@@ -110,6 +110,14 @@ def main(argv):
     if not dry:  # lets tmux-snapshot start saving again (cleared at every boot)
         (pathlib.Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "tmux-restored").touch()
 
+    if not dry:  # trusted path: pane processes changed, so rebind the ledger identities
+        try:
+            sys.path.insert(0, str(pathlib.Path(os.path.realpath(__file__)).parent))
+            import orch
+            orch.refresh_bindings()
+        except Exception as e:
+            log.append(f"ACL refresh failed: {e}")
+
     msg = "\n".join(log) or "nothing to restore: every saved window already exists"
     print(msg)
     if not dry:
