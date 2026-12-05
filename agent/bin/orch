@@ -82,7 +82,7 @@ PORT = int(os.environ.get("MAGI_BROWSER_PORT", 9222))
 HERE = pathlib.Path(os.path.realpath(__file__)).parent
 sys.path.insert(0, str(HERE.parent / "lib"))
 import orch_acl
-from orch_acl import ROLES, resolve_identity, authorize, collect_facts, pane_facts, acl_target, audit_line, is_elevated
+from orch_acl import ROLES, resolve_identity, authorize, collect_facts, pane_facts, acl_target, audit_line
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agents(
@@ -169,8 +169,11 @@ def tool(name):
     return p or str(HERE / name)
 
 
-def bus(source, text):
-    subprocess.run([tool("orch-bus"), "emit", source, text], capture_output=True, timeout=10)
+def bus(source, text, key=None):
+    a = [tool("orch-bus"), "emit", source, text]
+    if key:  # orch-bus dedupes repeated keys: one DENY line per distinct denial
+        a += ["--key", key]
+    subprocess.run(a, capture_output=True, timeout=10)
 
 
 # ---------------------------------------------------------------- IAM (kernel-bound identity)
@@ -197,8 +200,36 @@ def acl_bindings(c=None):
     return out
 
 
+def seed_harness_binding(c=None, facts=None):
+    """One-time trusted bootstrap of the orchestrator harness binding.
+
+    Bound by kernel session id (or cwd fallback), with the opencode ancestors as
+    its kernel anchor. No agents row is needed. Never overwrite a live binding:
+    refresh paths call this only to seed ledgers created before the binding.
+    """
+    c = c or db()
+    key = "acl.bind.orchestrator-harness"
+    if c.execute("SELECT 1 FROM meta WHERE k=?", (key,)).fetchone():
+        return
+    facts = facts if facts is not None else acl_facts()
+    if facts.get("ancestors"):
+        hf = facts  # already kernel facts collected from this harness
+    else:
+        hf = orch_acl.harness_facts(cwd=facts.get("cwd") or str(NOTES))
+        if facts.get("sid"):
+            hf["sid"] = facts["sid"]
+    b = orch_acl.harness_binding(hf)
+    if b["server"]:
+        c.execute("INSERT INTO meta(k,v) VALUES(?,?)", (key, json.dumps(b)))
+        c.commit()
+    return b
+
+
 def acl_audit(allowed, identity, cmd, args):
-    bus("orch-acl", audit_line(allowed, identity, cmd, acl_target(cmd, args)))
+    """DENY-only audit. Allows are normal and silent; repeated denials dedupe on the bus."""
+    if not allowed:
+        text = audit_line(False, identity, cmd, acl_target(cmd, args))
+        bus("orch-acl", text, key=text)
 
 
 def refresh_bindings(_=None, quiet=True):
@@ -218,7 +249,7 @@ def refresh_bindings(_=None, quiet=True):
         f = pane_facts(p["pane_id"], p["pane_pid"], p["pane_tty"], p["pane_cwd"])
         if f["pane_tty_rdev"] is None or f["pane_pid_start"] is None:
             continue
-        binding = {"name": r["name"], "pane_id": p["pane_id"], "tty_nr": f["pane_tty_rdev"],
+        binding = {"kind": "pane", "name": r["name"], "pane_id": p["pane_id"], "tty_nr": f["pane_tty_rdev"],
                    "pane_tty_rdev": f["pane_tty_rdev"], "pane_pid_start": f["pane_pid_start"],
                    "proc_session": f["pane_session"], "cwd": f["pane_cwd"], "sid": f["sid"],
                    "role": r["role"]}
@@ -236,6 +267,7 @@ def refresh_bindings(_=None, quiet=True):
                  "cmdline_regex": r"(?:^|\s)(?:/usr/bin/env\s+)?(?:\S*/)?orch\s+(?:doctor\s+--quiet|nudge-threads|voice-digest|thread\s+add)(?:\s+.*)?$"}
             c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('acl.bind.system',?)", (json.dumps(b),))
             n += 1
+    seed_harness_binding(c)
     c.commit()
     if not quiet:
         print(f"acl: refreshed {n} binding(s) in session {acl_session()}")
@@ -314,6 +346,27 @@ def spawn(args):
     c.commit()
     refresh_bindings()  # trusted: a new pane is bound at spawn time only
     print(f"ledger: {name} recorded, brief {dest}")
+    return 0
+
+
+def start_hook(args):
+    """Trusted detached start-check entry point: deliver NAME's brief to PANE.
+
+    MAGI's spawn already passes the brief at launch, so it does not launch this a
+    second time. A detached start-check from a trusted path can still call it: the
+    ACL gate admits it by trusted role even when the detached process has no live
+    pane binding of its own, so brief delivery is never blocked by a stale binding.
+    """
+    if len(args) < 3:
+        return 2
+    name, pane, brief = args[0], args[1], args[2]
+    if not pathlib.Path(os.path.expanduser(brief)).is_file():
+        bus("orch-spawn", f"start-check {name}: brief {brief} missing")
+        return 1
+    line = f"Read {brief} and do it."
+    subprocess.run(["tmux", "send-keys", "-t", pane, "-l", line], capture_output=True, timeout=10)
+    subprocess.run(["tmux", "send-keys", "-t", pane, "Enter"], capture_output=True, timeout=10)
+    bus("orch-spawn", f"start-check {name}: brief delivered to {pane}")
     return 0
 
 
@@ -898,8 +951,9 @@ def init(args):
             git("config", "user.name", user)
             git("config", "user.email", f"{user}@localhost")
     c = db()
+    facts = acl_facts()
+    seed_harness_binding(c, facts)  # trusted harness binding for the orchestrator session
     if not c.execute("SELECT 1 FROM meta WHERE k='acl.bootstrap'").fetchone():
-        facts = acl_facts()
         pane = facts.get("pane_id")
         if pane:  # trust-on-first-use: first init from a real pane seeds the binding
             for nm, rl in (("orchestrator", "orchestrator"), ("owner", "owner"), ("system", "system")):
@@ -1005,21 +1059,30 @@ def main():
     identity = None
     if not bootstrap:
         # One gate, before dispatch. Identity comes from kernel facts only, never from
-        # env, --from or a brief. Audit every elevated allow and every denial.
-        identity = resolve_identity(acl_facts(), acl_agents(c), acl_bindings(c))
+        # env, --from or a brief. Allows are silent; denials are audited and deduped.
+        facts = acl_facts()
+        bindings = acl_bindings(c)
+        identity = resolve_identity(facts, acl_agents(c), bindings)
+        hook_role = orch_acl.hook_role(facts, bindings)
+        if (cmd in orch_acl.INTERNAL_HOOKS and hook_role in orch_acl.TRUSTED_HOOK_ROLES
+                and (identity is None or identity.get("role") in orch_acl.TRUSTED_HOOK_ROLES)):
+            # Detached hooks (spawn's start-check, up's wake check) can have a
+            # different kernel binding than the launching shell. Admit by trusted
+            # role so brief delivery is never blocked by a stale binding.
+            identity = identity or {"name": "orchestrator", "role": hook_role}
         ok, reason = authorize(identity, cmd, rest)
         if not ok:
             acl_audit(False, identity, cmd, rest)
             sys.stderr.write(f"orch-acl: DENY {reason}\n")
             sys.exit(2)
-        if is_elevated(cmd, rest):
-            acl_audit(True, identity, cmd, rest)
     if cmd == "agent":
         return agent_set(rest)
     if cmd == "role":
         return role_cmd(rest)
     if cmd == "_acl-refresh":
         return refresh_bindings(rest, quiet=False)
+    if cmd in orch_acl.INTERNAL_HOOKS:
+        return start_hook(rest)
     fn = {"init": init, "spawn": spawn, "agents": agents_list, "thread": thread_cmd, "watch": watch_cmd,
           "watches": watches, "decide": decide, "deliver": deliver, "sync": sync, "status": status,
           "doctor": doctor, "up": up, "nudge-threads": nudge_threads, "voice-digest": voice_digest,

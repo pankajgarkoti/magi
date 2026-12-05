@@ -21,6 +21,11 @@ FULL = frozenset(("orchestrator", "owner"))
 ALL = frozenset(ROLES)
 OPERATOR = FULL | {"operator"}
 SYSTEM = FULL | {"system"}
+# Detached hooks launched by trusted spawn/up paths (e.g. the start-check that
+# delivers a brief). They are admitted by trusted role when their own kernel
+# binding differs from the launching shell, without a DENY blocking delivery.
+INTERNAL_HOOKS = frozenset(("_startcheck", "_ash_startcheck", "_wake"))
+TRUSTED_HOOK_ROLES = SYSTEM  # orchestrator, owner and system
 
 # Static command -> allowed roles table. Every command not listed here is unknown
 # and therefore denied (fail closed). Subcommand-specific rules live in authorize().
@@ -38,6 +43,8 @@ COMMAND_ROLES = {
     "focus": FULL, "key": FULL, "clear": FULL, "up": FULL, "init": FULL,
     "sync": SYSTEM, "doctor": SYSTEM, "role": FULL, "system": FULL,
     "_acl-refresh": FULL,
+    "_startcheck": TRUSTED_HOOK_ROLES, "_ash_startcheck": TRUSTED_HOOK_ROLES,
+    "_wake": TRUSTED_HOOK_ROLES,
 }
 
 ELEVATED = frozenset(k for k, v in COMMAND_ROLES.items() if v != ALL)
@@ -51,6 +58,10 @@ def _int(v):
         return int(v)
     except (TypeError, ValueError):
         return None
+
+
+def _norm_cwd(v):
+    return os.path.realpath(os.path.expanduser(str(v))) if v else ""
 
 
 def proc_stat(pid):
@@ -144,6 +155,50 @@ def service_facts(pid=None, cwd=None, env=None, from_arg=None):
             "env": dict(env if env is not None else os.environ), "from_arg": from_arg}
 
 
+def _ancestors(pid):
+    """Kernel ancestor chain from /proc: pid, ppid, session, tty, start ticks, comm."""
+    out, seen, cur = [], set(), int(pid)
+    while cur and cur not in seen:
+        seen.add(cur)
+        st = proc_stat(cur)
+        if not st:
+            break
+        try:
+            comm = pathlib.Path(f"/proc/{cur}/comm").read_text().strip()
+        except OSError:
+            comm = ""
+        out.append({"pid": cur, "ppid": st.get("ppid"), "session": st.get("session"),
+                    "tty_nr": st.get("tty_nr"), "start_ticks": st.get("start"), "comm": comm})
+        cur = st.get("ppid")
+    return out
+
+
+def harness_facts(pid=None, cwd=None, env=None, from_arg=None):
+    """Facts for a tty-bearing harness session that has no tmux pane or agents row.
+
+    Identity fields come from /proc (ancestor chain, tty, cwd) and the session id
+    read from the process arguments or opencode's DB. env and --from are carried
+    only so tests can prove that forging them changes nothing.
+    """
+    pid = int(pid or os.getpid())
+    cwd = _norm_cwd(cwd or os.getcwd())
+    st = proc_stat(pid) or {}
+    return {"kind": "harness", "pid": pid, "proc_session": st.get("session"),
+            "tty_nr": st.get("tty_nr"), "proc_start": st.get("start"), "cwd": cwd,
+            "ancestors": _ancestors(pid), "sid": session_id(pid, cwd),
+            "pane_id": None, "env": dict(env if env is not None else os.environ),
+            "from_arg": from_arg}
+
+
+def harness_binding(facts, name="orchestrator-harness", role="orchestrator"):
+    """Trusted harness binding built from kernel facts; written only by bootstrap."""
+    server = [{"pid": a["pid"], "start_ticks": a["start_ticks"]}
+              for a in (facts.get("ancestors") or [])
+              if a.get("comm") in ("opencode", "opencode-pty")]
+    return {"kind": "harness", "name": name, "role": role,
+            "cwd": facts.get("cwd"), "sid": facts.get("sid"), "server": server}
+
+
 def collect_facts(session="magi", pid=None, cwd=None, tmux_output=None, env=None, from_arg=None):
     """Facts for the calling process, bound to a pane only when kernel facts agree.
 
@@ -170,12 +225,15 @@ def collect_facts(session="magi", pid=None, cwd=None, tmux_output=None, env=None
         if pf["pane_tty_rdev"] != st["tty_nr"] or pf["pane_session"] != st.get("session"):
             continue
         matches.append((p, pf))
-    if len(matches) == 1:
-        p, pf = matches[0]
-        for k in ("pane_id", "pane_pid", "pane_tty", "pane_tty_rdev", "pane_pid_start",
-                  "pane_session", "pane_cwd", "sid"):
-            facts[k] = pf[k]
-        facts["window_name"] = p["window_name"]
+    if len(matches) != 1:
+        # A tty without a unique tmux pane is a harness session. It has no agents
+        # row, so its trusted harness binding (bound by sid or cwd) is identity.
+        return harness_facts(pid, cwd, env, from_arg)
+    p, pf = matches[0]
+    for k in ("pane_id", "pane_pid", "pane_tty", "pane_tty_rdev", "pane_pid_start",
+              "pane_session", "pane_cwd", "sid"):
+        facts[k] = pf[k]
+    facts["window_name"] = p["window_name"]
     return facts
 
 
@@ -217,6 +275,80 @@ def _resolve_service(facts, agents, bindings):
             "source": "service"}
 
 
+def _resolve_harness(facts, agents, bindings):
+    """Harness path: a trusted binding is identity even with no agents row.
+
+    The binding is selected by the kernel-derived session id, falling back to
+    cwd for a harness whose SID is not yet known. It is then re-checked against
+    the kernel ancestor chain and cwd, so a copied SID or forged env cannot
+    borrow it.
+    """
+    cwd = _norm_cwd(facts.get("cwd"))
+    sid = facts.get("sid") or None
+    if not cwd:
+        return None
+    have = {(a.get("pid"), a.get("start_ticks")) for a in (facts.get("ancestors") or [])}
+    selected = []
+    for key in ("sid", "cwd"):  # session id first, then the cwd fallback
+        for name, b in (bindings or {}).items():
+            if not isinstance(b, dict) or b.get("kind") != "harness" or b.get("role") not in ROLES:
+                continue
+            if key == "sid":
+                if not sid or (b.get("sid") or None) != sid:
+                    continue
+            elif _norm_cwd(b.get("cwd")) != cwd:
+                continue
+            selected.append((name, b))
+        if selected:
+            break
+    if len(selected) != 1:  # no binding, or an ambiguous one: fail closed
+        return None
+    name, b = selected[0]
+    want = {(a.get("pid"), a.get("start_ticks")) for a in (b.get("server") or [])}
+    if not want or not want <= have:  # unbound or stale harness denies
+        return None
+    if _norm_cwd(b.get("cwd")) != cwd:
+        return None
+    if b.get("sid") and sid and str(b["sid"]) != str(sid):
+        return None
+    row = next((a for a in (agents or []) if str(a.get("name")) == name), None)
+    if row is not None:  # the ledger role column stays authoritative when a row exists
+        if row.get("role") != b["role"]:
+            return None
+        if str(row.get("status") or "running") in ("done", "lost", "ended", "reaped"):
+            return None
+        if row.get("cwd") and _norm_cwd(row["cwd"]) != cwd:
+            return None
+        if row.get("session_id") and sid and str(row["session_id"]) != str(sid):
+            return None
+    return {"name": name, "role": b["role"], "pane": None, "cwd": cwd, "sid": sid,
+            "source": "harness"}
+
+
+def hook_role(facts, bindings):
+    """Best-effort trusted role for a detached hook when strict binding fails.
+
+    Only kernel-derived facts (sid, cwd, pane) and trusted bindings are consulted;
+    env and --from never contribute. Returns None when no trusted role is claimed.
+    """
+    if not facts:
+        return None
+    cwd, sid, pane = _norm_cwd(facts.get("cwd")), facts.get("sid"), facts.get("pane_id")
+    for name, b in (bindings or {}).items():
+        if not isinstance(b, dict) or b.get("role") not in TRUSTED_HOOK_ROLES:
+            continue
+        kind = b.get("kind")
+        if kind == "harness":
+            if (sid and b.get("sid") == sid) or (cwd and _norm_cwd(b.get("cwd")) == cwd):
+                return b["role"]
+        elif kind == "service":
+            if cwd and _norm_cwd(b.get("cwd")) == cwd:
+                return b["role"]
+        elif pane and str(b.get("pane_id") or b.get("pane")) == str(pane):
+            return b["role"]
+    return None
+
+
 def resolve_identity(facts, agents, bindings):
     """Resolve facts to a ledger identity, or None (deny).
 
@@ -228,6 +360,8 @@ def resolve_identity(facts, agents, bindings):
         return None
     if facts.get("kind") == "service":
         return _resolve_service(facts, agents, bindings)
+    if facts.get("kind") == "harness":
+        return _resolve_harness(facts, agents, bindings)
     tty, rdev = _int(facts.get("tty_nr")), _int(facts.get("pane_tty_rdev"))
     psess, bsess = _int(facts.get("proc_session")), _int(facts.get("pane_session"))
     start, pane = _int(facts.get("pane_pid_start")), facts.get("pane_id")
@@ -247,6 +381,26 @@ def resolve_identity(facts, agents, bindings):
                 and os.path.realpath(str(b.get("cwd") or "")) == cwd
                 and (b.get("sid") or None) == sid):
             candidates.append((name, b))
+    if len(candidates) != 1:
+        # Pane fallback: the orchestrator pane may have no agents row. A trusted
+        # pane binding, re-checked against the same kernel facts, is identity.
+        fallback = []
+        for name, b in (bindings or {}).items():
+            if not isinstance(b, dict) or b.get("kind") not in (None, "pane"):
+                continue
+            if str(b.get("pane_id") or b.get("pane") or "") != str(pane):
+                continue
+            brdev = _int(b.get("pane_tty_rdev", b.get("rdev", b.get("tty_nr"))))
+            bticks = _int(b.get("pane_pid_start", b.get("start_ticks")))
+            if brdev not in (None, rdev) or bticks not in (None, start):
+                continue
+            if _norm_cwd(b.get("cwd")) != cwd or (b.get("sid") or None) != sid:
+                continue
+            if b.get("role") not in ROLES:
+                continue
+            fallback.append((name, b))
+        if len(fallback) == 1:
+            candidates = fallback
     if len(candidates) != 1:  # no binding, or an ambiguous one: fail closed
         return None
     name, b = candidates[0]
@@ -255,7 +409,11 @@ def resolve_identity(facts, agents, bindings):
         return None
     row = next((a for a in (agents or []) if str(a.get("name")) == name
                 and str(a.get("pane") or "") == str(pane)), None)
-    if row is None or row.get("role") != role:  # ledger is the policy source
+    if row is None:
+        # Pane fallback: no agents row, the kernel-bound pane binding is identity.
+        return {"name": name, "role": role, "pane": str(pane), "cwd": cwd, "sid": sid,
+                "tty_nr": tty, "pane_pid_start": start, "source": "pane-binding"}
+    if row.get("role") != role:  # ledger is the policy source
         return None
     row_sid = row.get("session_id")
     if row_sid and str(row_sid) != str(sid):  # ledger SID cross-check

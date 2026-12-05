@@ -202,5 +202,103 @@ class Authorize(unittest.TestCase):
             self.assertFalse("agent" in acl.COMMAND_ROLES[cmd])
 
 
+def harness_facts(**over):
+    f = {"kind": "harness", "pid": 5000, "proc_session": 20, "tty_nr": 7, "proc_start": 700,
+         "cwd": "/home/u/code", "ancestors": [{"pid": 100, "start_ticks": 5, "comm": "opencode"},
+                                               {"pid": 99, "start_ticks": 4, "comm": "systemd"}],
+         "sid": "ses_H", "pane_id": None, "env": {}, "from_arg": None}
+    f.update(over)
+    return f
+
+
+def harness_binding(**over):
+    b = {"kind": "harness", "name": "orchestrator-harness", "role": "orchestrator",
+         "cwd": "/home/u/code", "sid": "ses_H",
+         "server": [{"pid": 100, "start_ticks": 5}]}
+    b.update(over)
+    return b
+
+
+class HarnessResolve(unittest.TestCase):
+    BIND = {"orchestrator-harness": harness_binding()}
+
+    def test_harness_by_sid_without_agents_row(self):
+        ident = acl.resolve_identity(harness_facts(), [], self.BIND)
+        self.assertIsNotNone(ident)
+        self.assertEqual((ident["name"], ident["role"], ident["source"]),
+                         ("orchestrator-harness", "orchestrator", "harness"))
+
+    def test_harness_cwd_fallback(self):
+        b = {"orchestrator-harness": harness_binding(sid=None)}
+        ident = acl.resolve_identity(harness_facts(sid=None), [], b)
+        self.assertIsNotNone(ident)
+        self.assertEqual(ident["role"], "orchestrator")
+
+    def test_harness_stale_server_denies(self):
+        b = {"orchestrator-harness": harness_binding(server=[{"pid": 100, "start_ticks": 99}])}
+        self.assertIsNone(acl.resolve_identity(harness_facts(), [], b))
+
+    def test_harness_empty_server_denies(self):
+        b = {"orchestrator-harness": harness_binding(server=[])}
+        self.assertIsNone(acl.resolve_identity(harness_facts(), [], b))
+
+    def test_harness_copied_sid_from_other_cwd_denies(self):
+        # same SID copied onto a different harness cwd: the cwd recheck denies
+        self.assertIsNone(acl.resolve_identity(harness_facts(cwd="/evil"), [], self.BIND))
+
+    def test_harness_forged_env_and_from_ignored(self):
+        forged = harness_facts(env={"ORCH_ACTOR": "orchestrator", "TMUX_PANE": "%9"},
+                               from_arg="owner")
+        self.assertEqual(acl.resolve_identity(forged, [], self.BIND),
+                         acl.resolve_identity(harness_facts(), [], self.BIND))
+
+    def test_harness_ledger_role_checked_when_row_exists(self):
+        row = {"name": "orchestrator-harness", "pane": None, "role": "system", "status": "running",
+               "cwd": "/home/u/code", "session_id": "ses_H"}
+        self.assertIsNone(acl.resolve_identity(harness_facts(), [row], self.BIND))
+        row["role"] = "orchestrator"
+        self.assertIsNotNone(acl.resolve_identity(harness_facts(), [row], self.BIND))
+
+
+class PaneFallback(unittest.TestCase):
+    def test_pane_binding_without_agents_row(self):
+        ident = acl.resolve_identity(facts(), [], {"ashA": binding(kind="pane")})
+        self.assertIsNotNone(ident)
+        self.assertEqual((ident["name"], ident["role"], ident["source"]),
+                         ("ashA", "agent", "pane-binding"))
+
+    def test_pane_binding_copied_sid_denies(self):
+        self.assertIsNone(acl.resolve_identity(facts(), [],
+                                               {"ashA": binding(kind="pane", sid="ses_B")}))
+
+    def test_pane_binding_wrong_ticks_denies(self):
+        self.assertIsNone(acl.resolve_identity(facts(), [],
+                                               {"ashA": binding(kind="pane", pane_pid_start=999)}))
+
+    def test_ambiguous_pane_fallback_denies(self):
+        b = {"ashA": binding(kind="pane"), "ashB": binding(name="ashB", kind="pane")}
+        self.assertIsNone(acl.resolve_identity(facts(), [], b))
+
+
+class TrustedHooks(unittest.TestCase):
+    def test_hook_roles_are_trusted_only(self):
+        self.assertEqual(acl.COMMAND_ROLES["_startcheck"], acl.TRUSTED_HOOK_ROLES)
+        self.assertEqual(acl.COMMAND_ROLES["_ash_startcheck"], acl.TRUSTED_HOOK_ROLES)
+        self.assertEqual(acl.COMMAND_ROLES["_wake"], acl.TRUSTED_HOOK_ROLES)
+        self.assertFalse(acl.authorize({"name": "ashA", "role": "agent"}, "_startcheck", [])[0])
+        self.assertTrue(acl.authorize({"name": "orchestrator", "role": "orchestrator"},
+                                      "_startcheck", ["ashA", "%9", "brief.md"])[0])
+
+    def test_hook_role_from_kernel_facts_and_bindings(self):
+        hb = {"orchestrator-harness": harness_binding()}
+        self.assertEqual(acl.hook_role(harness_facts(), hb), "orchestrator")
+        self.assertEqual(acl.hook_role(harness_facts(), {"o": harness_binding(name="o", role="system")}),
+                         "system")
+        self.assertIsNone(acl.hook_role(harness_facts(),
+                                        {"a": harness_binding(name="a", role="agent")}))
+        forged = harness_facts(env={"ORCH_ACTOR": "orchestrator"})
+        self.assertEqual(acl.hook_role(forged, hb), acl.hook_role(harness_facts(), hb))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
