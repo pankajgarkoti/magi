@@ -3,7 +3,7 @@ Description=Every 10 minutes, close agent sessions idle for an hour (20 min when
 
 [Timer]
 OnBootSec=10min
-OnUnitActiveSec=10min
+OnUnitActiveSec=6h
 
 [Install]
 WantedBy=timers.target

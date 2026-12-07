@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Detect new Nemesis signups and queue a welcome email for each.
+
+Read-only against the live Postgres via the backend container. State lives in
+~/.local/state/orchestrator. Nothing is emailed here: each new signup is emitted
+on the bus and appended to the queue so an operator can send the branded welcome
+from admin@computerreinvention.com using the Workspace browser session.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+STATE = Path.home() / ".local/state/orchestrator"
+SEEN = STATE / "nemesis-signups-seen.json"
+QUEUE = STATE / "nemesis-signups-queue.jsonl"
+
+SQL = """
+import os, json
+from sqlalchemy import create_engine, text
+e = create_engine(os.environ['DATABASE_URL'])
+with e.connect() as c:
+    rows = c.execute(text(
+        "select u.email, u.created_at, c.domain from users u "
+        "left join companies c on c.id=u.company_id order by u.created_at asc"
+    )).mappings().all()
+    print(json.dumps([
+        {'email': r['email'], 'created_at': str(r['created_at']), 'domain': r['domain']}
+        for r in rows
+    ]))
+"""
+
+STATE.mkdir(parents=True, exist_ok=True)
+
+result = subprocess.run(
+    [
+        "podman", "--cgroup-manager=cgroupfs", "exec", "-i", "nemesis-backend",
+        "python3", "-c", SQL,
+    ],
+    capture_output=True, text=True, timeout=30,
+)
+if result.returncode != 0:
+    print("signup watch: backend query failed:", result.stderr.strip()[:200])
+    raise SystemExit(1)
+
+try:
+    rows = json.loads(result.stdout.strip().splitlines()[-1])
+except Exception as exc:
+    print("signup watch: bad backend response:", exc)
+    raise SystemExit(1)
+
+seen = set()
+if SEEN.exists():
+    try:
+        seen = set(json.loads(SEEN.read_text()).get("emails", []))
+    except Exception:
+        seen = set()
+
+new = [r for r in rows if r.get("email") and r["email"] not in seen]
+if not seen:
+    # First run: seed without emitting historical signups.
+    new = []
+
+for row in new:
+    record = {
+        "email": row["email"],
+        "domain": row.get("domain"),
+        "signed_up_at": row.get("created_at"),
+        "queued_at": datetime.now(timezone.utc).isoformat(),
+        "action": "send branded welcome email from admin@computerreinvention.com",
+    }
+    with QUEUE.open("a") as handle:
+        handle.write(json.dumps(record) + "\n")
+    text = (
+        f"NEW NEMESIS SIGNUP {record['email']} "
+        f"(company {record['domain'] or 'n/a'}). "
+        f"Send the branded welcome email from admin@computerreinvention.com; "
+        f"queue: {QUEUE}"
+    )
+    subprocess.run(
+        [
+            str(Path.home() / ".local/bin/orch-bus"), "emit", "nemesis-signups", text
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    print("queued", record["email"])
+
+SEEN.write_text(json.dumps({"emails": sorted({r["email"] for r in rows if r.get("email")})}, indent=2))
