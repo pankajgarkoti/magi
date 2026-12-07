@@ -1411,7 +1411,7 @@ class Magi(Gtk.ApplicationWindow):
                                     [("power-saver", "SAVER"), ("balanced", "BALANCED"), ("performance", "PERF")],
                                     self.set_profile, meta="tuned-ppd · h/l to change"))
         p.section("SESSION")
-        p.add(Row(self, "lock", "󰌾", "LOCK", "hyprlock · SUPER+Esc", activate=self.do_lock, glyph_class="ctl"))
+        p.add(Row(self, "lock", "󰌾", "LOCK", "gtklock · SUPER+Esc", activate=self.do_lock, glyph_class="ctl"))
         p.add(Row(self, "suspend", "󰤄", "SUSPEND", "sleep · locks first", glyph_class="danger",
                   activate=lambda: self.do_power("SUSPEND", ["systemctl", "suspend"]), confirm="SUSPEND"))
         p.add(Row(self, "logout", "󰍃", "LOG OUT", "end the Hyprland session · tmux keeps running",
@@ -1476,7 +1476,7 @@ class Magi(Gtk.ApplicationWindow):
                    "net.hadess.PowerProfiles", "ActiveProfile", "s", value], cb)
 
     def do_lock(self):
-        argv = ["sh", "-c", "pidof hyprlock || hyprlock"]
+        argv = ["sh", "-c", "pidof gtklock || gtklock"]
         if DRY_RUN:
             print("magi: dry run:", argv)
             self.status("DRY RUN · LOCK", "warn")
