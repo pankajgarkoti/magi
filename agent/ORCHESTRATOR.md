@@ -102,7 +102,8 @@ publish to: workers, scripts, timers, browser-bus probes. You don't poll it.
 - **Receive:** with the default `BUS_DELIVERY=idle`, new events are typed into your input as one
   `[event bus] 14:02 source: text | ...` line, only when you are idle and the input box is empty.
   These lines come from MAGI, not the user. Act on what needs acting on; the rest is information.
-  With `BUS_DELIVERY=off`, read them between tasks with `orch-bus unread`.
+  With `BUS_DELIVERY=off`, read them between tasks with `orch-bus unread`. ACL `ALLOW`,
+  `ROLE` and `BIND` audits stay in the log and are never delivered; only `DENY` interrupts you.
 - `orch-bus tail 30` shows recent raw events. The tmux window `bus` follows the log for the user.
 - Worker `[magi]` lines from `spawn` are logged on the bus too, marked delivered, so they don't
   arrive twice.
