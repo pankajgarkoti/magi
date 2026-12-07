@@ -21,7 +21,7 @@ STOW_PACKAGES=(hypr gtk ranger alacritty tmux shell)
 # repos + COPR sdegler/hyprland. Most are already on Fedora Workstation.
 PKGS=(
   # Hyprland stack (COPR sdegler/hyprland)
-  hyprland hyprlock hypridle hyprpaper hyprsunset hyprpolkitagent hyprland-guiutils
+  hyprland gtklock hypridle hyprpaper hyprsunset hyprpolkitagent hyprland-guiutils
   xdg-desktop-portal-hyprland waybar cliphist
   # bar, notifications, launcher, tray applets, portals
   mako wofi blueman network-manager-applet nm-connection-editor xdg-desktop-portal-gtk
@@ -291,7 +291,7 @@ for pkg in "${STOW_PACKAGES[@]}"; do
 done
 # files eva-theme generates (not links): keep the user's originals on the first install
 if [ "$FIRST_INSTALL" = 1 ] && [ "$UPDATE" = 0 ]; then
-  for rel in .config/mako/config .config/wofi/style.css .config/hypr/hyprlock.conf \
+  for rel in .config/mako/config .config/wofi/style.css .config/hypr/gtklock.conf \
              .config/hypr/hyprpaper.conf .config/hypr/hyprtoolkit.conf .config/xsettingsd/xsettingsd.conf \
              .config/waybar/colors.css; do
     if [ -e "$HOME/$rel" ] && [ ! -L "$HOME/$rel" ]; then backup "$rel"; moved=$((moved + 1)); fi
@@ -401,7 +401,7 @@ settings() {
   gs org.gnome.desktop.wm.preferences titlebar-font 'IosevkaTerm Nerd Font Mono Bold 10'
   gs org.gnome.desktop.interface gtk-theme EVA
   gs org.gnome.desktop.interface color-scheme prefer-dark
-  # eva-theme writes mako/wofi/hyprlock/hyprpaper/hyprtoolkit/xsettingsd configs, GTK theme,
+  # eva-theme writes mako/wofi/gtklock/hyprpaper/hyprtoolkit/xsettingsd configs, GTK theme,
   # icons, GtkSourceView scheme and the lock image, and sets the theme gsettings
   eva-theme "$1"
 }
@@ -447,7 +447,7 @@ else
       if [ -f "/usr/lib/systemd/user/$u" ]; then gen=$((gen + 1)); else fail "missing user unit: $u"; fi
     done
   fi
-  for f in .config/mako/config .config/wofi/style.css .config/hypr/hyprlock.conf .config/hypr/hyprpaper.conf \
+  for f in .config/mako/config .config/wofi/style.css .config/hypr/gtklock.conf .config/hypr/hyprpaper.conf \
            .config/hypr/hyprtoolkit.conf .config/xsettingsd/xsettingsd.conf .cache/eva-lock.png \
            .local/share/themes/EVA/gtk-3.0/gtk.css .local/share/themes/EVA/gtk-4.0/gtk.css \
            .local/share/icons/EVA/index.theme .local/share/gtksourceview-5/styles/eva.xml .config/waybar/colors.css \

@@ -34,7 +34,7 @@ RUN set -eux; \
     curl -fsSL --retry 3 -o /etc/yum.repos.d/_copr-sdegler-hyprland.repo \
       "https://copr.fedorainfracloud.org/coprs/sdegler/hyprland/repo/fedora-${FEDORA}/sdegler-hyprland-fedora-${FEDORA}.repo"; \
     . /tmp/magi-pkgs.sh; \
-    dnf -y install "${PKGS[@]}"; \
+    dnf -y install --skip-unavailable "${PKGS[@]}"; \
     for p in "${PKGS[@]}"; do rpm -q --quiet "$p"; done; \
     sed -i 's/^enabled=1/enabled=0/' /etc/yum.repos.d/_copr-sdegler-hyprland.repo; \
     rm /tmp/magi-pkgs.sh; dnf clean all

@@ -259,7 +259,7 @@ backups and an uninstall script. The orchestrator layer is a separate opt-in ste
 
 ## What's in it
 
-- Hyprland 0.57 with the new Lua config, from the `sdegler/hyprland` COPR. Also hyprlock,
+- Hyprland 0.57 with the new Lua config, from the `sdegler/hyprland` COPR. Also gtklock,
   hypridle, hyprpaper, hyprsunset and hyprpolkitagent.
 - waybar, mako for notifications, wofi as the launcher, cliphist for clipboard history.
 - `magi`, a control centre that replaces GNOME's quick settings: network, Bluetooth,
@@ -435,7 +435,7 @@ before the first install wins). Backups are never deleted; remove `~/.magi-backu
 when you are happy. Packages stay installed. To remove them too:
 
 ```bash
-sudo dnf remove hyprland hyprlock hypridle hyprpaper hyprsunset hyprpolkitagent waybar
+sudo dnf remove hyprland gtklock hypridle hyprpaper hyprsunset hyprpolkitagent waybar
 sudo dnf copr remove sdegler/hyprland
 ```
 

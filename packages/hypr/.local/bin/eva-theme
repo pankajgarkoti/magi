@@ -54,49 +54,7 @@ window { background-color: alpha($base, 0.92); border: 2px solid $accent; }
 #entry:selected #text { color: $base; font-weight: bold; }
 CSS
 
-# lock screen: hex lattice over the theme wallpaper
-eva-lock-image >/dev/null || echo "eva-theme: lock image not generated" >&2
-case "$new" in nerv) label="NERV · AUTHORISATION REQUIRED" ;; unit01) label="EVA UNIT-01 · PILOT AUTHORISATION" ;; *) label="MAGI · AUTHORISATION REQUIRED" ;; esac
-cat > ~/.config/hypr/hyprlock.conf <<CONF
-general {
-    hide_cursor = true
-}
-background {
-    path = ~/.cache/eva-lock.png
-}
-label {
-    text = \$TIME
-    font_family = IosevkaTerm Nerd Font Mono
-    font_size = 84
-    color = rgb(${accent2#\#})
-    position = 0, 140
-    halign = center
-    valign = center
-}
-label {
-    text = $label
-    font_family = IosevkaTerm Nerd Font Mono
-    font_size = 13
-    color = rgb(${accent#\#})
-    position = 0, 50
-    halign = center
-    valign = center
-}
-input-field {
-    size = 340, 46
-    rounding = 0
-    outline_thickness = 2
-    outer_color = rgb(${accent#\#})
-    inner_color = rgba(0,0,0,0.75)
-    font_color = rgb(${text#\#})
-    check_color = rgb(9be564)
-    fail_color = rgb(ff8c1a)
-    placeholder_text = password
-    position = 0, -30
-    halign = center
-    valign = center
-}
-CONF
+# gtklock follows the system GTK theme; no separate lock config is generated.
 
 # every colour in colors.css as $C_<name> (C_base, C_surface1, C_dim, C_bad...)
 eval "$(sed -n 's/^@define-color \([a-z0-9_]*\) \(#[0-9a-fA-F]*\);.*/C_\1=\2/p' $T/current/colors.css)"

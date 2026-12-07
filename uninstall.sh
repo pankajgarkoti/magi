@@ -48,7 +48,7 @@ else
 fi
 
 echo "==> removing files MAGI generated"
-for f in .config/mako/config .config/wofi/style.css .config/hypr/hyprlock.conf .config/hypr/hyprpaper.conf \
+for f in .config/mako/config .config/wofi/style.css .config/hypr/gtklock.conf .config/hypr/hyprpaper.conf \
          .config/hypr/hyprtoolkit.conf .config/xsettingsd/xsettingsd.conf .config/hypr/themes/current .config/waybar/colors.css \
          .cache/eva-lock.png .local/share/themes/EVA .local/share/icons/EVA \
          .local/share/gtksourceview-5/styles/eva.xml .local/state/magi .cache/magi; do
@@ -87,7 +87,7 @@ echo "    restored $n path(s)"
 cat <<EOF
 
 MAGI configs removed. Packages (Hyprland, waybar, ...) are still installed; remove them with
-  sudo dnf remove hyprland hyprlock hypridle hyprpaper hyprsunset hyprpolkitagent waybar
+  sudo dnf remove hyprland gtklock hypridle hyprpaper hyprsunset hyprpolkitagent waybar
   sudo dnf copr remove sdegler/hyprland
 Wallpapers in ~/Pictures/wallpapers/eva and the font in ~/.local/share/fonts/IosevkaTerm-NerdFont
 were left in place. Log out and pick your previous session (GNOME) at the login screen.

@@ -134,7 +134,7 @@ hl.bind(mod .. " + F",      hl.dsp.window.fullscreen({ action = "toggle" }))
 hl.bind(mod .. " + V",      hl.dsp.window.float({ action = "toggle" }))
 hl.bind(mod .. " + P",      hl.dsp.window.pseudo())
 hl.bind(mod .. " + S",      hl.dsp.layout("togglesplit"))
-hl.bind(mod .. " + Escape", hl.dsp.exec_cmd("hyprlock"))
+hl.bind(mod .. " + Escape", hl.dsp.exec_cmd("gtklock"))
 hl.bind(mod .. " + SHIFT + E", hl.dsp.exit())
 
 -- Focus with hjkl and arrows; move windows with SHIFT
