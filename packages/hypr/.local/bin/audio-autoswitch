@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Make the most recently connected external audio device the default sink.
+
+Listens to PipeWire/PulseAudio sink events. On each event it records when an
+external sink appeared, picks the newest one that is still connected, and falls
+back to the built-in analog sink when no external device is present.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+STATE = Path(
+    os.getenv(
+        "AUDIO_AUTOSWITCH_STATE",
+        str(Path.home() / ".local/state/audio-autoswitch/recency.json"),
+    )
+)
+LOG = Path(
+    os.getenv(
+        "AUDIO_AUTOSWITCH_LOG",
+        str(Path.home() / ".local/state/audio-autoswitch/autoswitch.log"),
+    )
+)
+BUILTIN = os.getenv(
+    "NEMESIS_BUILTIN_SINK", "alsa_output.pci-0000_00_1f.3.analog-stereo"
+)
+
+
+def pactl(*args: str) -> str:
+    result = subprocess.run(
+        ["pactl", *args], capture_output=True, text=True, check=False
+    )
+    return result.stdout
+
+
+def note(message: str) -> None:
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as handle:
+        handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {message}\n")
+
+
+def sinks() -> list[str]:
+    names: list[str] = []
+    for line in pactl("list", "short", "sinks").splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[1]:
+            names.append(parts[1])
+    return names
+
+
+def default_sink() -> str:
+    for line in pactl("info").splitlines():
+        if line.lower().startswith("default sink:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def is_builtin(name: str) -> bool:
+    if name == BUILTIN:
+        return True
+    # Onboard analog PCI audio is built-in; USB and Bluetooth are external.
+    return bool(re.match(r"^alsa_output\.pci-[^.]+\.analog-stereo$", name))
+
+
+def load_state() -> dict[str, float]:
+    try:
+        raw = json.loads(STATE.read_text(encoding="utf-8"))
+        return {str(k): float(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def save_state(state: dict[str, float]) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    STATE.chmod(0o600)
+
+
+def sync() -> None:
+    names = sinks()
+    if not names:
+        return
+    state = load_state()
+    now = time.time()
+    for index, name in enumerate(names):
+        if not is_builtin(name) and name not in state:
+            state[name] = now + index * 0.001
+    for name in list(state):
+        if name not in names:
+            del state[name]
+    save_state(state)
+
+    externals = [(stamp, name) for name, stamp in state.items() if name in names]
+    if externals:
+        target = max(externals)[1]
+    else:
+        target = next((name for name in names if is_builtin(name)), names[0])
+
+    if not target or target == default_sink():
+        return
+    pactl("set-default-sink", target)
+    for line in pactl("list", "short", "sink-inputs").splitlines():
+        parts = line.split("\t")
+        if parts and parts[0].strip():
+            pactl("move-sink-input", parts[0].strip(), target)
+    note(f"default={target}")
+
+
+def main() -> None:
+    # Hyprland can reload its config; only one listener should own the sinks.
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    lock = (STATE.parent / "autoswitch.lock").open("w")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    sync()
+    proc = subprocess.Popen(
+        ["pactl", "subscribe"], stdout=subprocess.PIPE, text=True
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if "on sink" in line:
+            sync()
+
+
+if __name__ == "__main__":
+    main()

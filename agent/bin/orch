@@ -1064,7 +1064,12 @@ def voice_digest(args):
 
 def main():
     a = sys.argv[1:]
-    if not a or a[0] in ("-h", "--help", "help"):
+    # Help is documentation, never an action. Resolve it before identity and ACL
+    # so orch --help, orch help and orch <cmd> --help work for every caller.
+    if any(arg in ("-h", "--help", "help") for arg in a):
+        print(__doc__)
+        return
+    if not a:
         print(__doc__)
         return
     cmd, rest = a[0], a[1:]

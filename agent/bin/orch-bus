@@ -30,7 +30,7 @@ text is replaced by a one-line quarantine notice. The first high-risk event trip
 breaker: nothing more is shown or typed until the owner runs `orch-bus resume`, and the owner is
 alerted by a desktop notification and an "[orch] SECURITY" WhatsApp self-chat message.
 """
-import json, os, pathlib, sys, time
+import json, os, pathlib, re, sys, time
 
 sys.path.insert(0, str(pathlib.Path(os.path.realpath(__file__)).parent.parent / "lib"))
 import bus_guard as G  # noqa: E402
@@ -74,6 +74,15 @@ def conf_value(key, default):
     return default
 
 
+def alertable(e):
+    """ACL allow and bind audits stay in the log; only denials interrupt the agent."""
+    if e.get("source") == "orch-acl" and not re.match(
+        r"^\s*DENY\b", e.get("text", "")
+    ):
+        return False
+    return True
+
+
 def dispatch():
     """Deliver batched events to the orchestrator through MAGI's agent adapters, so the idle
     check and the "never type over a draft" check work for every supported agent."""
@@ -97,7 +106,8 @@ def dispatch():
                 with BUS.open("rb") as f:
                     f.seek(off)
                     chunk = f.read()
-                events = [e for e in parse(chunk.decode(errors="replace").splitlines()) if not e.get("delivered")]
+                events = [e for e in parse(chunk.decode(errors="replace").splitlines())
+                          if not e.get("delivered") and alertable(e)]
                 if events:
                     msg = "[event bus] " + " | ".join(fmt(e) for e in events)
                     if len(msg) > 1500:

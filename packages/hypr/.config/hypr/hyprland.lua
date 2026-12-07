@@ -40,6 +40,8 @@ hl.on("hyprland.start", function()
     -- eva-wifi stays resident (hidden) so SUPER+SHIFT+W / the bar open it in ~100 ms
     hl.exec_cmd("eva-wifi --daemon")
     hl.exec_cmd("wl-paste --watch cliphist store")
+    -- Prefer the most recently connected external audio device (USB/Bluetooth)
+    hl.exec_cmd(HOME .. "/.local/bin/audio-autoswitch")
     -- MAGI control centre and overview stay resident (hidden) so they open instantly
     hl.exec_cmd("magi --daemon")
     hl.exec_cmd("magi-overview --daemon")
