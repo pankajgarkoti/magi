@@ -32,6 +32,11 @@ a turn, or on top of something the user is typing.
 
    If either check fails the events stay queued and `delivered` stays 0. Delivery is
    `tmux send-keys -l` followed by a separate Enter; the consumed rows are then marked delivered.
+   The read-undelivered → deliver → mark-delivered section runs under an exclusive `flock` on
+   `dispatch.lock` (`dispatch_pass_locked`), so a second dispatch process cannot claim the same
+   batch and type it twice. `dispatch.offset` is now only a migration input, hence the separate
+   lock file. `tests/agent/bus_dispatch_lock/test_dispatch_lock.py` races two dispatchers and
+   proves one delivery; its unlocked control reproduces the old duplicate.
 3. **Typed sources and a pull mode.** Every event carries its source (`agent build-2`,
    `page-title`, `orch-doctor`, …). With `BUS_DELIVERY=off` nothing is typed and the agent reads
    with `orch-bus unread`, which keeps its own `last_read_id` marker in the database.
