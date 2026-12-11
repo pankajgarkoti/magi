@@ -21,6 +21,10 @@ waitfor() { local n=$1; shift; for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 &
 wins() { tmux list-windows -t =magi -F '#W' 2>/dev/null; }
 port_up() { curl -s --max-time 2 http://127.0.0.1:9222/json/version | grep -q webSocketDebuggerUrl; }
 bb_connected() { python3 -c 'import json,os,sys; d=json.load(open(os.path.expanduser("~/.local/state/browser-bus/status.json"))); sys.exit(0 if d.get("connected") else 1)'; }
+EVDB="$HOME/.local/state/orchestrator/events.db"
+evdb_rows() { python3 -c "import sqlite3,sys; c=sqlite3.connect('file:$EVDB?mode=ro',uri=True); print(c.execute('select count(*) from events where text like ?',('%'+sys.argv[1]+'%',)).fetchone()[0])" "$1"; }
+evdb_since() { python3 -c "import sqlite3,sys; c=sqlite3.connect('file:$EVDB?mode=ro',uri=True); print(c.execute('select count(*) from events where at>=? and text like ?',(float(sys.argv[1]),'%'+sys.argv[2]+'%')).fetchone()[0])" "$1" "$2"; }
+evdb_last() { python3 -c "import sqlite3,sys; c=sqlite3.connect('file:$EVDB?mode=ro',uri=True); r=c.execute('select text from events where text like ? order by id desc limit 1',('%'+sys.argv[1]+'%',)).fetchone(); print(r[0] if r else '')" "$1"; }
 
 common() {
   for u in orch-bus.service browser-bus.service; do check "unit $u active" systemctl --user is-active "$u"; done
@@ -58,7 +62,7 @@ orch-bus unread >/dev/null
 orch-bus emit test-bus "round trip $$"
 check "orch-bus emit -> unread" bash -c "orch-bus unread | grep -q 'test-bus: round trip $$'"
 orch-bus emit test-bus "dedupe $$" --key "k$$"; orch-bus emit test-bus "dedupe $$" --key "k$$"
-check "orch-bus --key drops the repeat" bash -c "[ \$(grep -c 'dedupe $$' ~/.local/state/orchestrator/events.jsonl) = 1 ]"
+check "orch-bus --key drops the repeat" test "$(evdb_rows "dedupe $$")" = 1
 
 # ---- delivery into the idle orchestrator (the stub logs every line it receives)
 LOG=$(ls -t ~/.magi-stub/*.log 2>/dev/null | head -1)
@@ -88,16 +92,19 @@ srv=$!
 sleep 2
 tab=$(curl -s -X PUT "http://127.0.0.1:9222/json/new?http://127.0.0.1:8765/index.html" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 since=$(date +%s)
-newev() { python3 -c "import json,os,sys; sys.exit(0 if any(json.loads(l).get('at',0)>=$since for l in open(os.path.expanduser('~/.local/state/orchestrator/events.jsonl')) if '\"page-title\"' in l) else 1)"; }
+newev() { [ "$(evdb_since "$since" page-title)" -gt 0 ]; }
 if waitfor 30 newev; then
-  pass "browser-bus: page-title probe event on the bus: $(grep '"source": "page-title"' ~/.local/state/orchestrator/events.jsonl | tail -1 | cut -c1-120)"
+  pass "browser-bus: page-title probe event on the bus: $(evdb_last page-title | cut -c1-120)"
 else
   fail "browser-bus: no page-title event"; browser-bus status | head -20
 fi
 sleep 20
 python3 - <<'PY'
-import json, os, re, time
-ev = [e for e in (json.loads(l) for l in open(os.path.expanduser("~/.local/state/orchestrator/events.jsonl")) if '"page-title"' in l) if e["at"] > time.time() - 60]
+import os, re, sqlite3, time
+db = os.path.expanduser("~/.local/state/orchestrator/events.db")
+c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+ev = [{"at": at, "text": text} for at, text in c.execute(
+    "select at,text from events where at>=? and text like '%page-title%'", (time.time() - 60,))]
 d = [round(e["at"] - int(m.group(1)) / 1000, 3) for e in ev if (m := re.search(r"t=(\d+)", e["text"]))]
 d = sorted(d)
 if d:

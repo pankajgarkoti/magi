@@ -16,23 +16,25 @@ a turn, or on top of something the user is typing.
 
 ## Design
 
-1. **One append-only log.** `orch-bus emit SOURCE "text"` appends one JSON line
-   (`ts`, `at`, `source`, `text`, optional dedupe `key`) to
-   `~/.local/state/orchestrator/events.jsonl`. No broker, no port. Anything that can run a
-   command can publish: workers, shell scripts, systemd timers, browser probes.
-2. **Idle-gated delivery.** `orch-bus dispatch` (the `orch-bus.service` user unit) watches the
-   log's size. When there are undelivered events it waits 3 s so a burst coalesces, then types
+1. **One append-only log.** `orch-bus emit SOURCE "text"` inserts one row
+   (`ts`, `at`, `source`, `text`, trust, risk, reasons, optional dedupe `key`, `delivered`) into
+   `~/.local/state/orchestrator/events.db`. The full original JSON is kept in the row's `raw`
+   column, and `id` is a stable monotonic number. The old `events.jsonl` is kept only as a
+   one-time migration source; nothing writes to it now. No broker, no port. Anything that can run
+   a command can publish: workers, shell scripts, systemd timers, browser probes.
+2. **Idle-gated delivery.** `orch-bus dispatch` (the `orch-bus.service` user unit) reads rows with
+   `delivered=0`. When there are undelivered events it waits 3 s so a burst coalesces, then types
    them into the orchestrator's pane as one `[event bus] …` line, but only if:
    - the agent's own state reports idle (for Claude Code: `~/.claude/sessions/<pid>.json`;
      for opencode its local server API; for Codex its session rollout file), and
    - the input box is empty, read from the pane per agent, so a half-typed message is never
      overwritten.
 
-   If either check fails the events stay queued and the read offset doesn't move. Delivery is
-   `tmux send-keys -l` followed by a separate Enter.
+   If either check fails the events stay queued and `delivered` stays 0. Delivery is
+   `tmux send-keys -l` followed by a separate Enter; the consumed rows are then marked delivered.
 3. **Typed sources and a pull mode.** Every event carries its source (`agent build-2`,
    `page-title`, `orch-doctor`, …). With `BUS_DELIVERY=off` nothing is typed and the agent reads
-   with `orch-bus unread`, which keeps its own offset.
+   with `orch-bus unread`, which keeps its own `last_read_id` marker in the database.
 4. **Worker events on the same path.** `magi-agent spawn` watches each worker it starts and
    delivers "finished", "waiting at a prompt" and "exited" through the same idle gate, then logs
    them on the bus marked `delivered`.

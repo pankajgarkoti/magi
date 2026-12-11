@@ -137,9 +137,10 @@ notes; nothing is pushed anywhere. `NOTES_DIR=...` in `~/.config/magi/agent.conf
 
 Both are on by default in the image (`agent/setup.sh` turns them on for an install.sh setup).
 
-**Event bus.** `orch-bus emit SOURCE "text"` appends one line to
-`~/.local/state/orchestrator/events.jsonl`. Workers, scripts, timers and browser probes publish
-there; nothing polls from the agent's side. `orch-bus.service` types whatever piled up into the
+**Event bus.** `orch-bus emit SOURCE "text"` stores one row in
+`~/.local/state/orchestrator/events.db` (SQLite, with a `delivered` flag). The old
+`events.jsonl` is kept only as a one-time migration source. Workers, scripts, timers and browser
+probes publish there; nothing polls from the agent's side. `orch-bus.service` types whatever piled up into the
 orchestrator as one `[event bus] …` line, and only when the orchestrator is idle and its input
 box is empty, so nothing interrupts a turn or a half-typed message. With `BUS_DELIVERY=off` in
 `~/.config/magi/agent.conf` events are only logged, and the orchestrator reads them with

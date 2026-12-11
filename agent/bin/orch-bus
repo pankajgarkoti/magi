@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """orch-bus: the MAGI event bus. Any process publishes a one-line event; the orchestrator reads
-them between tasks, or gets them typed into its input when it is idle. Events are appended to
-~/.local/state/orchestrator/events.jsonl, one JSON object per line. Nothing listens on a port.
+them between tasks, or gets them typed into its input when it is idle. Events are stored in
+~/.local/state/orchestrator/events.db (SQLite, one row per event). The old events.jsonl is kept
+only as a one-time migration source. Nothing listens on a port.
 
   orch-bus emit SOURCE TEXT [--key KEY] [--external] [--stdin] [--json] [--urgent]
                                           publish (KEY dedupes). --external: the text was written by
@@ -35,12 +36,12 @@ import json, os, pathlib, sys, time
 sys.path.insert(0, str(pathlib.Path(os.path.realpath(__file__)).parent.parent / "lib"))
 import bus_guard as G  # noqa: E402
 import bus_store  # noqa: E402
+import events_db  # noqa: E402
 
 HOME = pathlib.Path.home()
 DIR = bus_store.state_dir()
-BUS = DIR / "events.jsonl"
-OFFSET = DIR / "dispatch.offset"
-READ = DIR / "read.offset"
+BUS = DIR / "events.jsonl"       # migration source only, never written now
+READ = DIR / "read.offset"       # legacy pointer, migrated into events_db meta
 SEEN = DIR / "seen-keys"
 TEXT_MAX = 300
 
@@ -74,6 +75,32 @@ def conf_value(key, default):
     return default
 
 
+def dispatch_pass(c, deliver_fn):
+    """One delivery poll. Returns (consumed, retry_soon); retry_soon keeps the events queued
+    and asks the caller to retry in 5 s instead of the normal 15 s. Behavior is unchanged from
+    the byte-offset loop: read once, batch, deliver when accepted, then mark delivered."""
+    if bus_store.Bus(DIR).tripped():
+        return False, False  # circuit breaker: nothing is typed until `orch-bus resume`
+    if conf_value("BUS_DELIVERY", "idle") == "off":
+        # events are only logged, never typed. Consume them as before.
+        events_db.mark_delivered(c, [e["id"] for e in events_db.undelivered(c)])
+        return False, False
+    if not events_db.undelivered(c):  # quiet bus: original loop did not sleep or read
+        return False, False
+    time.sleep(3)  # let a burst coalesce into one line
+    events = events_db.undelivered(c)  # includes events emitted during the coalescing wait
+    if not events:
+        return False, False
+    msg = "[event bus] " + " | ".join(fmt(e) for e in events)
+    if len(msg) > 1500:
+        msg = msg[:1450] + f" ... (+more: orch-bus tail {len(events)})"
+    msg = G.typed_safe(msg)  # typed into an agent: no command prefix, no '@', one line
+    if not deliver_fn(msg, wait=30):
+        return False, True  # orchestrator busy, absent or holding a draft: keep the events
+    events_db.mark_delivered(c, [e["id"] for e in events])
+    return True, False
+
+
 def dispatch():
     """Deliver batched events to the orchestrator through MAGI's agent adapters, so the idle
     check and the "never type over a draft" check work for every supported agent."""
@@ -81,37 +108,16 @@ def dispatch():
     sys.path.insert(0, str(here.parent / "lib"))
     import magi_agents
     DIR.mkdir(parents=True, exist_ok=True)
-    BUS.touch()
-    if not OFFSET.exists():
-        OFFSET.write_text(str(BUS.stat().st_size))
+    c = events_db.open_bus(DIR)  # migrate JSONL once, then read undelivered rows from SQLite
     while True:
         try:
-            off = int(OFFSET.read_text() or 0)
-            size = BUS.stat().st_size
-            if size < off:  # log was trimmed
-                off = 0
-            if size > off and bus_store.Bus(DIR).tripped():
-                pass  # circuit breaker: nothing is typed until the owner runs `orch-bus resume`
-            elif size > off and conf_value("BUS_DELIVERY", "idle") != "off":
-                time.sleep(3)  # let a burst coalesce into one line
-                with BUS.open("rb") as f:
-                    f.seek(off)
-                    chunk = f.read()
-                events = [e for e in parse(chunk.decode(errors="replace").splitlines()) if not e.get("delivered")]
-                if events:
-                    msg = "[event bus] " + " | ".join(fmt(e) for e in events)
-                    if len(msg) > 1500:
-                        msg = msg[:1450] + f" ... (+more: orch-bus tail {len(events)})"
-                    msg = G.typed_safe(msg)  # typed into an agent: no command prefix, no '@', one line
-                    if not magi_agents.deliver_to_orchestrator(msg, wait=30):
-                        time.sleep(5)
-                        continue  # orchestrator busy, absent or holding a draft: keep the events
-                OFFSET.write_text(str(off + len(chunk)))
-            elif size > off:
-                OFFSET.write_text(str(size))
+            _, retry_soon = dispatch_pass(c, magi_agents.deliver_to_orchestrator)
+            if retry_soon:
+                time.sleep(5)
+                continue
         except Exception as e:  # never die: systemd would restart us, but keep the log readable
             print("dispatch error:", e, file=sys.stderr, flush=True)
-        time.sleep(15)  # poll-based OFFSET/size check; 15s is plenty since delivery tolerates delay
+        time.sleep(15)  # poll-based delivered check; 15s is plenty since delivery tolerates delay
 
 
 def main(argv):
@@ -158,34 +164,31 @@ def main(argv):
     elif cmd == "dispatch":
         dispatch()
     elif cmd == "unread":
-        off = int(READ.read_text() or 0) if READ.exists() else 0
-        data = BUS.read_bytes() if BUS.exists() else b""
-        if len(data) < off:
-            off = 0
-        new = parse(data[off:].decode(errors="replace").splitlines())
-        for e in new:
-            print(fmt(e))
-        if not new:
+        c = events_db.open_bus(DIR)
+        last = int(events_db.get_meta(c, "last_read_id", 0))
+        rows = events_db.rows_after(c, last)
+        for r in rows:
+            print(fmt(events_db.event(r)))
+        if not rows:
             print("(no new events)")
-        DIR.mkdir(parents=True, exist_ok=True)
-        READ.write_text(str(len(data)))
+        events_db.set_meta(c, "last_read_id", events_db.max_id(c))
     elif cmd == "live":
-        DIR.mkdir(parents=True, exist_ok=True)
-        BUS.touch()
-        with BUS.open() as f:
-            for e in parse(f.readlines()[-15:]):
-                print(fmt(e), flush=True)
-            while True:
-                l = f.readline()
-                if not l:
-                    time.sleep(1)
-                    continue
-                for e in parse([l]):
-                    print(fmt(e), flush=True)
+        c = events_db.open_bus(DIR)
+        for r in events_db.last_rows(c, 15):
+            print(fmt(events_db.event(r)), flush=True)
+        last = events_db.max_id(c)
+        while True:
+            rows = events_db.rows_after(c, last)
+            for r in rows:
+                print(fmt(events_db.event(r)), flush=True)
+            if rows:
+                last = rows[-1]["id"]
+            time.sleep(1)
     elif cmd == "tail":
         n = int(argv[1]) if len(argv) > 1 else 20
-        for l in (BUS.read_text().splitlines() if BUS.exists() else [])[-n:]:
-            print(l)
+        c = events_db.open_bus(DIR)
+        for r in events_db.last_rows(c, n):
+            print(r["raw"])
     else:
         print(__doc__, file=sys.stderr)
         return 2
