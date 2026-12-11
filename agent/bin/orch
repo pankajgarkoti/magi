@@ -11,7 +11,7 @@ Tables
   decisions     the owner's decisions, so nothing is re-asked or re-litigated
   deliverables  PRs, deploys, flags flipped, artifacts, messages sent
   nudges        every timed nudge typed into the orchestrator (voice-digest, open-threads)
-  events        mirror of the orch-bus log (~/.local/state/orchestrator/events.jsonl)
+  events        mirror of the orch-bus log (~/.local/state/orchestrator/events.db)
 
 Commands (all idempotent; none block for more than a few seconds)
   orch init                                   create/upgrade the schema, import reaper log + daily-note threads
@@ -48,14 +48,15 @@ import datetime as dt, json, os, pathlib, re, secrets, shutil, sqlite3, string, 
 HOME = pathlib.Path.home()
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import opencode_state as oc  # shared reads: which opencode session runs where, idle times
+import events_db  # shared SQLite storage for the orch-bus event log
 NOTES = pathlib.Path(os.environ.get("ORCH_NOTES", HOME / "Desktop/notes")).expanduser()
 ROOT = NOTES / "orchestrator"
 DB = ROOT / "orch.db"
 BRIEFS = ROOT / "briefs"
 BACKUPS = ROOT / "backups"
 TOOLING = ROOT / "tooling"
-STATE = HOME / ".local/state/orchestrator"
-BUS = STATE / "events.jsonl"
+STATE = events_db.state_dir()   # ORCH_BUS_DIR aware, same default as the bus
+BUS = STATE / "events.jsonl"   # migration source only; the live bus is events.db
 REAP_LOG = HOME / ".local/state/tmux-reap/closed.log"
 BIN = HOME / ".local/bin"
 UNITS = HOME / ".config/systemd/user"
@@ -389,12 +390,10 @@ def done_marker(text):
 def bus_events():
     out = []
     try:
-        for ln in BUS.read_text().splitlines():
-            try:
-                out.append(json.loads(ln))
-            except Exception:
-                pass
-    except OSError:
+        c = events_db.open_bus(STATE)
+        out = [events_db.event(r) for r in events_db.all_rows(c)]
+        c.close()
+    except Exception:
         pass
     return out
 
@@ -567,22 +566,21 @@ def deliver(args):
 # ---------------------------------------------------------------- sync / status
 def sync(_=None):
     c = db()
-    # bus events
-    if BUS.exists():
-        last = int((c.execute("SELECT v FROM meta WHERE k='bus_lines'").fetchone() or {"v": 0})["v"])
-        lines = BUS.read_text().splitlines()
-        if len(lines) < last:  # bus log was trimmed: restart counting from its new start
-            last = 0
-        day = dt.date.today().isoformat()
-        base = int((c.execute("SELECT COALESCE(MAX(line_no),0) m FROM events").fetchone())["m"])
-        for i, ln in enumerate(lines[last:], start=1):
-            try:
-                e = json.loads(ln)
-            except Exception:
-                continue
-            c.execute("INSERT OR IGNORE INTO events(day,ts,source,text,line_no) VALUES(?,?,?,?,?)",
-                      (day, e.get("ts"), e.get("source"), e.get("text"), base + i))
-        c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('bus_lines',?)", (str(len(lines)),))
+    # bus events: the SQLite id is the stable monotonic line number
+    bc = events_db.open_bus(STATE)
+    rows = events_db.all_rows(bc)
+    bc.close()
+    last_id = int((c.execute("SELECT v FROM meta WHERE k='bus_last_id'").fetchone() or {"v": 0})["v"])
+    if rows and last_id > rows[-1]["id"]:  # DB was rebuilt: resync from its start
+        last_id = 0
+    day = dt.date.today().isoformat()
+    for r in rows:
+        if r["id"] <= last_id:
+            continue
+        c.execute("INSERT OR IGNORE INTO events(day,ts,source,text,line_no) VALUES(?,?,?,?,?)",
+                  (day, r["ts"], r["source"], r["text"], r["id"]))
+    c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('bus_last_id',?)", (str(rows[-1]["id"] if rows else 0),))
+    c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('bus_lines',?)", (str(len(rows)),))
     # reaper log -> agents
     if REAP_LOG.exists():
         for ln in REAP_LOG.read_text().splitlines():
@@ -704,9 +702,11 @@ def doctor(args):
     except Exception as e:
         problems.append(f"ledger unusable: {e}")
     try:
-        STATE.mkdir(parents=True, exist_ok=True)
-        with BUS.open("a"):
-            pass
+        bc = events_db.open_bus(STATE)
+        ok = bc.execute("PRAGMA integrity_check").fetchone()[0]
+        bc.close()
+        if ok != "ok":
+            problems.append(f"event db integrity: {ok}")
     except Exception as e:
         problems.append(f"bus not writable: {e}")
     # expired watchers

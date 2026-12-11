@@ -91,8 +91,9 @@ Address panes by pane ID (`%3`) or by exact name (`=session:=window`), never by 
 
 ## Event bus
 
-`orch-bus` is a one-line event log (`~/.local/state/orchestrator/events.jsonl`) that anything can
-publish to: workers, scripts, timers, browser-bus probes. You don't poll it.
+`orch-bus` is an event log in SQLite (`~/.local/state/orchestrator/events.db`, one row per event
+with a `delivered` flag; the old `events.jsonl` is migration-only) that anything can publish to:
+workers, scripts, timers, browser-bus probes. You don't poll it.
 
 - **Publish:** `orch-bus emit SOURCE "text"` (add `--key K` to drop repeats). Put this line in every
   brief: `Report results with: orch-bus emit <window> "<result>"`. Long-running scripts you write

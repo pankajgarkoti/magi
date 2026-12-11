@@ -2,7 +2,8 @@
 and the circuit breaker. Shared by the notes system's and mAGI's orch-bus.
 
 Files (all in the state dir, default ~/.local/state/orchestrator, override ORCH_BUS_DIR):
-  events.jsonl      the bus (what Monitors, `orch-bus unread/live` and delivery read)
+  events.db         the bus (SQLite; what Monitors, `orch-bus unread/live` and delivery read)
+  events.jsonl      old bus log, kept only as a one-time migration source (never written now)
   quarantine.jsonl  full text of high-risk external events (never on the bus itself)
   held.jsonl        events written while the breaker is tripped; released by `orch-bus resume`
   breaker.json      present = tripped
@@ -19,21 +20,21 @@ built from fixed text + source + sanitised sender + reasons, never the payload.
 import json, os, pathlib, re, shutil, subprocess, sys, time
 
 import bus_guard as G
+import events_db
 
 HOME = pathlib.Path.home()
 
 
 def state_dir():
-    d = os.environ.get("ORCH_BUS_DIR")
-    if d:
-        return pathlib.Path(d)
-    return pathlib.Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "orchestrator"
+    return events_db.state_dir()
 
 
 class Bus:
     def __init__(self, d=None):
         self.dir = pathlib.Path(d) if d else state_dir()
-        self.bus = self.dir / "events.jsonl"
+        self.bus = self.dir / "events.jsonl"   # migration source only, never written now
+        self.db = self.dir / events_db.DB_NAME
+        self.conn = events_db.open_bus(self.dir)
         self.quar = self.dir / "quarantine.jsonl"
         self.held = self.dir / "held.jsonl"
         self.breaker = self.dir / "breaker.json"
@@ -43,6 +44,8 @@ class Bus:
     # ----------------------------------------------------------------- writing
     def _append(self, f, obj):
         self.dir.mkdir(parents=True, exist_ok=True)
+        if f == self.bus:  # the event bus is SQLite now; the JSONL file is migration-only
+            return events_db.insert(self.conn, obj)
         with f.open("a") as fh:
             fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
 

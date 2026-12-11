@@ -268,8 +268,16 @@ def ledger(c, info):
 
 def bus(c, info):
     s = info.get("orch-bus.service", {})
-    ev = STATE_HOME / "orchestrator/events.jsonl"
-    last = ago(ev.stat().st_mtime) if ev.exists() else "nothing logged yet"
+    ev = STATE_HOME / "orchestrator/events.db"
+    last = "nothing logged yet"
+    if ev.exists():
+        try:
+            c = sqlite3.connect(f"file:{ev}?mode=ro", uri=True, timeout=3)
+            t = c.execute("SELECT MAX(at) FROM events").fetchone()[0]
+            c.close()
+            last = ago(t) if t else "nothing logged yet"
+        except sqlite3.Error:
+            last = "db unavailable"
     up = s.get("ActiveState") == "active"
     deliv = c["BUS_DELIVERY"]
     row("OK" if up or deliv == "off" else "DOWN", "event bus",
