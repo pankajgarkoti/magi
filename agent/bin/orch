@@ -566,19 +566,21 @@ def deliver(args):
 # ---------------------------------------------------------------- sync / status
 def sync(_=None):
     c = db()
-    # bus events: the SQLite id is the stable monotonic line number
+    # bus events: the SQLite id is the sync cursor, but line_no keeps the ledger's own
+    # monotonic sequence from before the migration (line_no is UNIQUE and historical rows
+    # already occupy low ids). Using the bus id here would collide and silently drop events.
     bc = events_db.open_bus(STATE)
     rows = events_db.all_rows(bc)
     bc.close()
     last_id = int((c.execute("SELECT v FROM meta WHERE k='bus_last_id'").fetchone() or {"v": 0})["v"])
     if rows and last_id > rows[-1]["id"]:  # DB was rebuilt: resync from its start
         last_id = 0
+    new_rows = [r for r in rows if r["id"] > last_id]
     day = dt.date.today().isoformat()
-    for r in rows:
-        if r["id"] <= last_id:
-            continue
+    base = int((c.execute("SELECT COALESCE(MAX(line_no),0) m FROM events").fetchone())["m"])
+    for i, r in enumerate(new_rows, start=1):
         c.execute("INSERT OR IGNORE INTO events(day,ts,source,text,line_no) VALUES(?,?,?,?,?)",
-                  (day, r["ts"], r["source"], r["text"], r["id"]))
+                  (day, r["ts"], r["source"], r["text"], base + i))
     c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('bus_last_id',?)", (str(rows[-1]["id"] if rows else 0),))
     c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('bus_lines',?)", (str(len(rows)),))
     # reaper log -> agents

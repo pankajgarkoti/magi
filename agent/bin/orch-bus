@@ -31,7 +31,7 @@ text is replaced by a one-line quarantine notice. The first high-risk event trip
 breaker: nothing more is shown or typed until the owner runs `orch-bus resume`, and the owner is
 alerted by a desktop notification and an "[orch] SECURITY" WhatsApp self-chat message.
 """
-import json, os, pathlib, sys, time
+import fcntl, json, os, pathlib, sys, time
 
 sys.path.insert(0, str(pathlib.Path(os.path.realpath(__file__)).parent.parent / "lib"))
 import bus_guard as G  # noqa: E402
@@ -42,6 +42,7 @@ HOME = pathlib.Path.home()
 DIR = bus_store.state_dir()
 BUS = DIR / "events.jsonl"       # migration source only, never written now
 READ = DIR / "read.offset"       # legacy pointer, migrated into events_db meta
+LOCK = DIR / "dispatch.lock"     # exclusive claim across read -> deliver -> mark-delivered
 SEEN = DIR / "seen-keys"
 TEXT_MAX = 300
 
@@ -101,6 +102,23 @@ def dispatch_pass(c, deliver_fn):
     return True, False
 
 
+def dispatch_pass_locked(c, deliver_fn):
+    """One dispatcher at a time owns the read-undelivered -> deliver -> mark-delivered section.
+
+    The old loop held no lock between reading dispatch.offset and writing it back, so two
+    dispatchers delivered the same batch twice. dispatch.offset is now migration input, so the
+    exclusive claim uses its own dispatch.lock file. Idle gating, source tags, dedupe, quarantine
+    and the delivered flag are untouched; only the claim is serialized.
+    """
+    DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK.open("a") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            return dispatch_pass(c, deliver_fn)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def dispatch():
     """Deliver batched events to the orchestrator through MAGI's agent adapters, so the idle
     check and the "never type over a draft" check work for every supported agent."""
@@ -111,7 +129,7 @@ def dispatch():
     c = events_db.open_bus(DIR)  # migrate JSONL once, then read undelivered rows from SQLite
     while True:
         try:
-            _, retry_soon = dispatch_pass(c, magi_agents.deliver_to_orchestrator)
+            _, retry_soon = dispatch_pass_locked(c, magi_agents.deliver_to_orchestrator)
             if retry_soon:
                 time.sleep(5)
                 continue
