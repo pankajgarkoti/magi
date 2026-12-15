@@ -141,6 +141,27 @@ the deterministic run: "built until we can move on" becomes "built and so we
 can move on"; "Hey, if you can change your voice" becomes "See if you can
 change your voice".
 
+## Tradeoff and limits, stated plainly
+
+- Translate is not uniformly wrong. `heard.log:46196-46197` shows it turned
+  "CCL denying you" into "ACL denying you", a useful correction. This change
+  deliberately gives up that kind of rewrite for confident English in exchange
+  for word fidelity, which is what the owner asked for.
+- English is fixed; Hindi is not fixed by this PR. `typed_config` still returns
+  `TRANSLATE` for `hi`, `hi?` and `ur`, so Hindi and Hinglish typed text still
+  goes through the multilingual translate model. Its quality is still limited
+  by `HUD_TALK_MODEL=base` in the live drop-in and by `LID_MODEL=base` with
+  `EN_MIN_P=0.5`. A Hindi utterance misidentified as confident English would
+  be sent to `base.en` and could produce weak or empty text. That is a residual
+  risk, not a claim that this PR solves Hindi transcription.
+- Translate-only with beam 5 and VAD scored 4/35 (11.4%). Beam and VAD alone
+  are a partial improvement; the model and task choice is the dominant factor.
+- The fixture set is four English phrases only. No Hindi or Hinglish audio was
+  synthesised, so there is no before/after number for the non-English typed
+  path. A Hindi fixture should be added before touching that path further.
+- Restoring the documented `HUD_TALK_MODEL=small` default is recommended for
+  the Hindi path, but is a separate production change and is not applied here.
+
 ## Code hashes
 
 | File | sha256 |
