@@ -1,0 +1,80 @@
+{
+  "source": "read-only ~/.local/share/hud-listen/heard.log and ~/.local/state/voice/transcripts/2026-12-15.jsonl",
+  "written": "2026-12-15",
+  "pair_meaning": "heard = base.en transcribe path (Recognizer.english, lid_p); typed = base translate path (Recognizer.talk_text with HUD_TALK_MODEL=base) on the same audio",
+  "pairs": [
+    {
+      "ts": "22:57:10",
+      "dur": 1.3,
+      "lang": "en",
+      "p": 0.51,
+      "heard": "Okay, I'm I clear right now.",
+      "typed": "Okay, I might clear it right now."
+    },
+    {
+      "ts": "23:02:28",
+      "dur": 2.7,
+      "lang": "en",
+      "p": 0.79,
+      "heard": "The voicing protest final will come through.",
+      "typed": "The voice input is finally built and so..."
+    },
+    {
+      "ts": "22:58:20",
+      "dur": 5.3,
+      "lang": "en",
+      "p": 0.97,
+      "heard": "and also I'm seeing that the orchestrator CLI is CCL denying you.",
+      "typed": "And also I'm seeing that the orchestrator CLI is ACL denying you."
+    }
+  ],
+  "config_before": {
+    "en_model": "base.en",
+    "talk_model": "base",
+    "lid_model": "base",
+    "stt": "hybrid",
+    "language_id_fallback": "EN_MIN_P=0.5; 'en' with p<0.5 is routed to IndicConformer Hindi",
+    "transcribe_kwargs": {
+      "task": "transcribe (default)",
+      "language": "en",
+      "beam_size": 2,
+      "vad_filter": false,
+      "no_speech_threshold": 0.5,
+      "log_prob_threshold": -1.0,
+      "condition_on_previous_text": false
+    },
+    "talk_kwargs": {
+      "task": "translate",
+      "beam_size": 2,
+      "vad_filter": false,
+      "no_speech_threshold": 0.5,
+      "log_prob_threshold": -1.0,
+      "condition_on_previous_text": false
+    },
+    "live_dropins": [
+      "hud-listen.service.d/inject.conf: HUD_STT=hybrid, HUD_MODEL=base.en",
+      "hud-listen.service.d/voice-on.conf: HUD_TALK_MODEL=base, HUD_SOURCE=bluez_input.2C:BE:EE:C2:B8:0C"
+    ]
+  },
+  "narrowband_fixture_wer": {
+    "description": "4 piper-synthesised English phrases, 300-3400 Hz bandpass plus noise at 16 kHz; synthesised with --noise-scale 0 --noise-w-scale 0 so hashes and WER are reproducible; run tests/agent/voice_transcription_eval.py --check",
+    "fixture_sha256_prefix": {
+      "p0.wav": "9d43a133e2201cd0",
+      "p1.wav": "5b3b44cbc5e4210e",
+      "p2.wav": "1c65e1790ecadee8",
+      "p3.wav": "484d65a69f0e501a"
+    },
+    "current_typed_base_translate_beam2": {
+      "errors": 5,
+      "words": 35
+    },
+    "proposed_typed_base_en_transcribe_beam5_vad": {
+      "errors": 0,
+      "words": 35
+    },
+    "proposed_translate_base_beam5_vad": {
+      "errors": 4,
+      "words": 35
+    }
+  }
+}

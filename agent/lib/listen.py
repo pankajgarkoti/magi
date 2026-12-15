@@ -19,6 +19,8 @@ from datetime import datetime
 
 import numpy as np
 
+from voice_decode import ENGLISH, segment_kept
+
 TARGET = os.environ.get("HUD_TARGET", "")
 MODEL = os.environ.get("HUD_MODEL", "base.en")
 MODEL_DIR = os.environ.get("HUD_MODEL_DIR", "")
@@ -61,12 +63,16 @@ def load_model():
 
 
 def transcribe(model, pcm):
+    """English decoding uses the shared policy: beam 5, VAD, tolerant thresholds.
+
+    See agent/lib/voice_decode.py and docs/voice-transcription.md for why the old
+    beam_size=2 / vad_filter=False / -1.0 log-prob filter lost words on a
+    bandlimited Bluetooth mic.
+    """
     audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-    segments, _ = model.transcribe(
-        audio, language="en", beam_size=2, vad_filter=False, condition_on_previous_text=False,
-        no_speech_threshold=0.5, log_prob_threshold=-1.0,
-    )
-    kept = [s.text.strip() for s in segments if s.no_speech_prob < 0.5 and s.avg_logprob > -1.0]
+    cfg = ENGLISH
+    segments, _ = model.transcribe(audio, condition_on_previous_text=False, **cfg.kwargs())
+    kept = [s.text.strip() for s in segments if segment_kept(s.no_speech_prob, s.avg_logprob, cfg)]
     return " ".join(kept).strip()
 
 
